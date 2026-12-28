@@ -13,6 +13,9 @@ struct Label { status: Status }
 const LABELS: refine.DecodeTable<Label> = refine.precompute_word<Label>()
 
 test "look up a packed status" {
+    assert LABELS.len() == 3
+    assert LABELS.get(0) is .Some(a) && a.status == "OPEN"
+    assert LABELS.get(2) is .Some(b) && b.status == "VOID"
     assert LABELS.get(1) is .Some(x) && x.status == "PAID"
     assert LABELS.get(3) is .None
 }
@@ -38,6 +41,18 @@ layouts. Passing a smaller width excludes valid words. Passing a larger width
 evaluates additional candidates. Never use a trusted projection in this callback.
 The table stores only the results returned by the supplied function. Rebuild it
 when the layout, grammar or business rules change.
+
+## When does a table save time?
+
+| Code | `00` | `01` | `10` | `11` |
+| --- | --- | --- | --- | --- |
+| Result | OPEN | PAID | VOID | Invalid |
+
+Blood checks four candidates at compile time. Refine retains three entries. The lookup rejects code 3 because it falls outside the table.
+
+[Change the number of reads and runs](https://dava96.github.io/refine/#payback). The example adds one clean build to the time for all runs. At 104,000 reads per run, the order table added 100.731 ms to the build and saved 3.000 ms per run. The first whole run that covers that cost is run 34.
+
+The regional route test uses 260 valid codes in a nine-bit domain. At the same batch size, the table saved 17.680 ms per run. The estimate fell to seven runs per build. These results depend on the workload and machine.
 
 ## Bounds and costs
 

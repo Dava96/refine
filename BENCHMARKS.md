@@ -2,8 +2,10 @@
 
 Eight million five-flag records fit in 8 MB with Packed, down from 40 MB.
 Building and scanning them took 8.30 ms instead of 21.07 ms on this machine.
-For a terrain grid the plain tile already takes one byte. Packed tied it.
+For a terrain grid the Standard Blood tile already takes one byte. Packed tied it.
 Dense saved 10 MiB on that grid and took 19.16 ms longer.
+
+[Try the interactive benchmarks](https://dava96.github.io/refine/#bench). The size sliders select measured runs. Editing an individual shelf or label changes the diagram.
 
 ## Results
 
@@ -60,7 +62,33 @@ For the catalogue, the benchmark explicitly uses the equivalent test
 `Sku(s.clone())` and packing. It never reconstructs strings. Workloads
 that need the full text again should measure that cost separately.
 
-## Measurement and reproduction
+## Optional features
+
+[Compare the decoders](https://dava96.github.io/refine/#payback) at 104,000 reads per run. Both versions read the same input codes. Storage counts the input bytes. The executable includes the compiled constants.
+
+| Workload | Decoder | Compile (ms) | Run (ms) | Compiler RAM (MiB) | Peak RAM (MiB) | Storage (KiB) | Executable (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Orders | Direct | 1096.131 | 4.431 | 281.22 | 1.80 | 101.56 | 128.04 |
+| Orders | Table | 1196.862 | 1.431 | 284.21 | 1.85 | 101.56 | 121.36 |
+| Routes | Direct | 1170.312 | 19.584 | 301.13 | 1.92 | 203.13 | 145.62 |
+| Routes | Table | 1282.162 | 1.904 | 305.93 | 1.90 | 203.13 | 129.63 |
+
+[Precomputation](PRECOMPUTE.md) took an estimated 34 runs per build to save time for order states and seven for routes. We used the median of seven clean builds and nine executions per decoder.
+
+| Test | Format | Compile (ms) | Run (ms) | Peak RAM (MiB) | Storage (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 3,200,000 reports | Default | 1058.382 | 7.563 | 2.84 | 1171.88 |
+| 3,200,000 reports | Niche | 1043.409 | 7.734 | 2.39 | 781.25 |
+| 250,000 `.blood` files | Standard Blood | 768.616 | 7.069 | 7.43 | 2929.69 |
+| 250,000 `.blood` files | Affixed | 891.421 | 17.501 | 5.96 | 2441.41 |
+| 250,000 `.png` files | Standard Blood | 720.483 | 7.137 | 7.39 | 2441.41 |
+| 250,000 `.png` files | Affixed | 848.467 | 17.581 | 5.97 | 2441.41 |
+
+The [sensor test](https://dava96.github.io/refine/#options) counts missing reports in Dense storage. The Affixed version of the [path test](https://dava96.github.io/refine/#pathsDemo) restores each file name before it checks the first digit. The `.png` suffix takes four bytes, exactly the size of each offset. The pool reduced peak RAM but took longer to scan and build.
+
+For sensors and paths, we used three clean builds and nine executions per version. We alternated the order of the two versions. The [raw measurements](https://dava96.github.io/refine/option_samples.csv) include all 408 observations.
+
+## Reproduce the six baseline tests
 
 - **Elapsed** covers process launch through exit, including the timing wrapper,
   data generation, validation, allocation, inserts, edits, scan and assertions.

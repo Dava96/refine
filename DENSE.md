@@ -5,29 +5,43 @@ unsigned codes in a vector of 64-bit words. The first code starts at the
 low bit of word zero. Codes can span two words. The last word's unused
 high bits remain zero, including after removal.
 
-For this period, 100 years need seven bits. Twelve months and an explicit niche for a
-missing month need four more. At 64 entries, this uses 11 words (88 bytes)
-of payload versus 128 bytes for 64 two-byte packed records. These figures
-exclude vector metadata and spare capacity.
+## How many shelves fit in one word?
+
+Each shelf needs ten bits for the box count and one bit for the sales switch. [Add a fifth shelf](https://dava96.github.io/refine/#dense) to compare the layouts.
+
+| Format | Complete records in 64 bits | Bytes for 4 shelves | Bytes for 5 shelves | Bytes for 6 shelves |
+| --- | ---: | ---: | ---: | ---: |
+| Standard Blood | 2 | 16 | 20 | 24 |
+| Packed | 4 | 8 | 10 | 12 |
+| Dense | 5 | 8 | 8 | 16 |
+
+The first five records use 55 bits. The low nine bits of shelf six fill the first word. Its high two bits start the next word. Dense reserves a whole word for those two bits.
 
 ```blood
-type Year = u16 where self >= 2000 && self <= 2099
-type Month = u8 where self >= 1 && self <= 12
+type Units = u16 where self <= 1000
 
 @derive(Copy, refine.BitPacked)
-struct Period {
-    year: Year,
-    @refine.BitPacked(niche)
-    month: Option<Month>,
+struct Stock {
+    units: Units,
+    paused: bool,
 }
 
-test "store checked periods" {
-    let codes = refine.Dense.new(Period.packed_bits(),64)
-    let p = Period { year: 2026, month: .Some(12) }
-    assert codes.push(p.pack().raw())
-    assert codes.get(0) is .Some(bits) && Period.from_raw(bits) is .Some(q) && q.year == 2026
+test "split shelf six across two words" {
+    let rows = refine.Dense.new(Stock.packed_bits(), 6)
+    for i in 1u64..6 {
+        let item = Stock { units: Units(i.to_u16()), paused: false }
+        assert rows.push(item.pack().raw())
+    }
+    let last = Stock { units: 347, paused: true }
+    assert rows.push(last.pack().raw())
+    assert rows.words().len() == 2
+    assert rows.words()[0] >> 55 == 347
+    assert rows.words()[1] == 2
+    assert rows.get(5) is .Some(code) && code == 1371
 }
 ```
+
+The table counts payload bytes. It excludes spare capacity and the collection itself.
 
 ## Operations
 

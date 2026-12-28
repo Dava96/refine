@@ -1,6 +1,6 @@
 # String refinement storage on Blood 0.0.23
 
-Choose the strongest rule your data actually satisfies.
+[Try a product code](https://dava96.github.io/refine/#skuDemo) or [enter file paths](https://dava96.github.io/refine/#pathsDemo). Choose the strongest rule your data satisfies.
 A known extension alone can be shared across a pool. Adding an exact
 byte length also lets Refine determine the space needed for each stem.
 For structured identifiers, use [bounded ASCII patterns](PATTERNS.md).

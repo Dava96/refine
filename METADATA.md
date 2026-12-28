@@ -6,13 +6,14 @@ a derived record appears in `T.domains()`. A standalone pattern is available
 through `refine.pattern_domain(source)`.
 
 ```blood
-type Quantity = u16 where self <= 1000
+type Units = u16 where self <= 1000
 
 @derive(Copy, refine.BitPacked)
-struct Stock { units: Quantity, paused: bool }
+struct Stock { units: Units, paused: bool }
 
 test "inspect an integer field" {
     let units = Stock.domains().units
+    assert Stock.domains().paused.offset == 10
     assert units.offset == 0 && units.width == 10
     assert units.storage_cardinality() is .Some(n) && n == 1001
     assert units.unused_codes() == 23 && units.order_preserving()

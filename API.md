@@ -4,48 +4,46 @@ This reference covers the supported application and package interfaces for Blood
 
 ## Where validation happens
 
-In this example, twelve months and one missing value fit in four bits. Three more codes fit the storage but fail validation. Run the example in a test file in a package named `app` with a dependency on `refine`.
+The [sensor example](https://dava96.github.io/refine/#options) distinguishes an offline connection from a missing report. With a niche, each of the four codes is valid. Without a niche, an extra bit marks absence and the code 3 is invalid.
 
 ```blood
 namespace app
 
-type Month = u8 where self >= 1 && self <= 12
+@derive(Copy)
+enum Link { Offline, Weak, Good }
 
 @derive(Copy, refine.PackedWord)
-struct Period {
+struct Reading {
     @refine.BitPacked(niche)
-    month: Option<Month>,
+    signal: Option<Link>,
 }
 
-test "a missing field is a valid record" {
-    let value = Period { month: .None }
-    let code = value.pack().raw()
-    assert code == 12
-    assert Period.from_raw(code) is .Some(p) && p.month is .None
-    assert Period.from_raw(13) is .None
-    assert Period.from_raw(256) is .None
-    let rows = refine.Dense.new(Period.packed_bits(), 2)
-    assert rows.push(code)
-    assert rows.push(13)
-    assert !rows.push(16)
-    assert rows.count_equal(code) == 1
+@derive(Copy, refine.BitPacked)
+struct Tagged { signal: Option<Link> }
+
+test "no report differs from a reported outage" {
+    let missing = Reading { signal: .None }
+    let offline = Reading { signal: .Some(.Offline) }
+    assert missing.pack().raw() == 3 && offline.pack().raw() == 0
+    assert Reading.from_raw(3) is .Some(x) && x.signal is .None
+    assert Reading.from_raw(0) is .Some(y) && y.signal is .Some(.Offline)
+    assert Reading.packed_bits() == 2 && Tagged.packed_bits() == 3
+    let tagged = Tagged { signal: .None }
+    assert tagged.pack().raw() == 4
 }
 
-test "all byte inputs classify checked words without truncation" {
-    assert refine.Word.width<Period>() == 4
+test "checked decoding accepts only the four signal codes" {
     for i in 0u64..256 {
-        if refine.Word.from_raw<Period>(i) is .Some(x) {
-            assert i <= 12 && refine.Word.accepts<Period>(x)
-            assert refine.Word.encode<Period>(x) == i
-            assert refine.Word.decode_trusted<Period>(i).pack().raw() == i
-        } else { assert i > 12 }
+        if refine.Word.from_raw<Reading>(i) is .Some(x) {
+            assert i < 4 && x.pack().raw() == i
+            let t = Tagged { signal: x.signal }
+            assert t.pack().raw() == (if i == 3 { 4u64 } else { i })
+        } else { assert i >= 4 }
     }
-    assert Period.niche_at(std.u64.MAX) is .None
-    assert Period.niche() is .Some(marker) && marker.unpack() is .None
 }
 ```
 
-Validate external words with `Period.from_raw` **before narrowing them**. Converting 256 to a byte first could lose the high bits that identify invalid data.
+Check external words with `Reading.from_raw` before you narrow them. If you convert 256 to a byte first, it becomes 0 and looks like an offline report. Dense checks the width of each code. The record decoder checks the field rules.
 
 ## Record storage
 

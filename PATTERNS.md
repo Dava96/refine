@@ -7,13 +7,36 @@ See also [inferred string layouts](STRINGS.md) and [optional string niches](STRI
 ```blood
 type Status = str where self == "OPEN" || self == "PAID" || self == "VOID"
 
-@derive(refine.BitPacked)
-struct Payment { status: Status, paid: bool }
+@derive(refine.PackedWord)
+struct Label { status: Status }
 ```
 
-The derive infers two bits for the status and one for the flag. The status codes are 0, 1 and 2 in declaration order. Reordering alternatives changes the stored representation. Use an explicit pattern to pin a layout or override the inferred order.
+The status uses two bits. Code 3 is invalid. [Select an order state](https://dava96.github.io/refine/#orders) to see the mapping. The status codes are 0, 1 and 2 in declaration order. Reordering alternatives changes the stored representation. Use an explicit pattern to pin a layout or override the inferred order.
 
 Inference requires a complete chain of up to 32 `self == "literal"` terms joined by `||` in Blood's printed rule. Use 1 to 127 printable ASCII bytes per literal. Refine excludes quotes, backslashes and dollar signs. Regex punctuation is treated literally. Use distinct choices to keep declaration order. Duplicate branches can select the automaton's lexicographic order. The derive declines partial rules and unfamiliar spellings. Unsupported types may still use an explicit storage format.
+
+## Product codes
+
+The [product label](https://dava96.github.io/refine/#skuDemo) has a fixed prefix and six decimal digits. The digits allow 1,000,000 values. Refine needs 20 bits to distinguish them. Packed uses a 32-bit word. The exact layout uses three bytes.
+
+```blood
+const FORMAT: Option<refine.Pattern> = refine.pattern("SKU-[0-9]{6}")
+type Sku = str where refine.matches(self,FORMAT)
+@derive(refine.BitPacked)
+struct Product {
+    @refine.BitPacked(pattern: "SKU-[0-9]{6}")
+    sku: Sku,
+}
+
+test "six decimal digits retain leading zeroes" {
+    let p = Product { sku: Sku("SKU-003417") }
+    assert Product.packed_bits() == 20
+    assert p.pack().raw() == 3417
+    let .Some(row) = Product.from_raw(3417) else { assert false; return }
+    assert row.sku == "SKU-003417"
+    assert Product.from_raw(1000000) is .None
+}
+```
 
 ## Structured identifiers
 

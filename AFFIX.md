@@ -14,16 +14,19 @@ test "share an extension" {
     let files = Source.pool()
     assert files.append("main.blood")
     assert !files.append("notes.md")
-    assert files.append("猫.blood")
-    assert files.len() == 2 && files.middle_bytes() == 7
-    assert files.payload_bytes() == 15
+    assert files.append("src/orders.blood")
+    assert files.append("tests/cart.blood")
+    assert files.len() == 3 && files.middle_bytes() == 24
+    assert files.payload_bytes() == 36
     let .Some(path) = files.get(1) else { assert false; return }
-    assert Source.from_text(move path) is .Some(x) && x.path == "猫.blood"
+    assert Source.from_text(move path) is .Some(x) && x.path == "src/orders.blood"
 }
 ```
 
-The pool keeps `main` and `猫` in a shared byte buffer. Their end offsets
-are 4 and 7. The pool stores the six-byte suffix once. A failed append
+[Edit the paths and suffix](https://dava96.github.io/refine/#pathsDemo). The default list contains `main.blood`, `src/orders.blood` and `tests/cart.blood`. The names occupy 42 UTF-8 bytes. The pool stores 24 variable bytes and 12 bytes of offsets. A four-byte suffix such as `.png` saves exactly what the offsets cost.
+
+The pool keeps `main`, `src/orders` and `tests/cart` in a shared byte buffer.
+Their end offsets are 4, 14 and 24. The pool stores the six-byte suffix once. A failed append
 leaves the pool unchanged. Reading a string restores the extension.
 Use `from_text` to check an owned string and obtain the typed record.
 

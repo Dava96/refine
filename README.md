@@ -36,29 +36,32 @@ Package {
 }
 ~~~
 
-## Pack a date into two bytes
+## Pack a shelf record
 
-Save this as `app/src/dates.blood`.
+A shelf holds up to 1,000 boxes. The shop can pause sales for a stock check. A `u16` gives the count 16 bits. The range 0 to 1,000 needs only 10 bits. Refine uses the next bit for the sales switch.
+
+Save this example as `app/src/inventory.blood`.
 
 ```blood
-namespace dates
+namespace inventory
 
-type Year = u16 where self >= 2000 && self <= 2099
-type Month = u8 where self >= 1 && self <= 12
-type Day = u8 where self >= 1 && self <= 31
+type Units = u16 where self <= 1000
 
 @derive(Copy, refine.BitPacked)
-struct Date { year: Year, month: Month, day: Day }
+struct Stock {
+    units: Units,
+    paused: bool,
+}
 
-test "store a date" {
-    let date = Date { year: 2026, month: 12, day: 26 }
-    let packed = date.pack()
-    assert Date.packed_bits() == 16
-    assert std.mem.size_of<Date.Packed>() == 2
-    assert packed.unpack() is .Some(d) && d.year == 2026 && d.month == 12 && d.day == 26
-    assert Date.from_raw(100) is .None
-    let month = Date.domains().month
-    assert month.offset == 7 && month.bits == 4 && month.niches == 4
+test "store a shelf with sales paused" {
+    let item = Stock { units: 347, paused: true }
+    let packed = item.pack()
+    assert Stock.packed_bits() == 11
+    assert std.mem.size_of<Stock>() == 4
+    assert std.mem.size_of<Stock.Packed>() == 2
+    assert packed.raw() == 1371
+    assert packed.unpack() is .Some(x) && x.units == 347 && x.paused
+    assert Stock.from_raw(1023) is .None
 }
 ```
 
@@ -67,20 +70,26 @@ Run these commands from `app/`.
 ```sh
 blood pkg lock
 blood test --engine vm
-blood show --expanded dates.Date
+blood show --expanded inventory.Stock
 ```
 
-For each range, the generated encoder subtracts the lower bound and packs the result into the fewest bits needed. Fields start at the low end of the word in declaration order.
+| Bits | 15 to 11 | 10 | 9 to 0 |
+| --- | ---: | ---: | ---: |
+| Field | Padding | Pause sales | Boxes |
+| Binary | `00000` | `1` | `0101011011` |
+| Value | 0 | 1 | 347 |
 
-| Field | Allowed values | Stored code for 2026-12-26 | Bit positions |
-| --- | --- | ---: | --- |
-| Year | 2000 to 2099 | 26 | 0 to 6 |
-| Month | 1 to 12 | 11 | 7 to 10 |
-| Day | 1 to 31 | 25 | 11 to 15 |
+The switch adds 1,024 to the stored number. The box count remains 347. Code 1,023 fits in ten bits but exceeds the shelf limit.
 
-The year has 128 possible codes and uses 100. Decoding rejects code 100. Refine checks each field independently. Your application must still check how many days a month has.
+[Change the count](https://dava96.github.io/refine/#stock) or [add another shelf](https://dava96.github.io/refine/#dense) to see the layout. The benchmark counts shelves with fewer than ten boxes and sales open.
 
-Supported fields include named integer refinements, public unit enums, booleans and [refined strings](STRINGS.md). A boolean takes one bit and must be a required field. For integers, the derive recognises ranges, strides, explicit choices and exclusions. Inspect the generated layout when changing a rule.
+| 8 million shelves | Time | Storage | Peak RAM |
+| --- | ---: | ---: | ---: |
+| Standard Blood | 21.318 ms | 30.52 MiB | 32.26 MiB |
+| Packed | 16.893 ms | 15.26 MiB | 16.95 MiB |
+| Dense | 22.814 ms | 10.49 MiB | 12.15 MiB |
+
+Packed took the least time in this test. Dense used the least memory. The [benchmark guide](BENCHMARKS.md) explains how we measured each value.
 
 ## Choose a representation
 
@@ -95,36 +104,49 @@ Supported fields include named integer refinements, public unit enums, booleans 
 
 Compare [execution time, storage and peak RAM](BENCHMARKS.md) for the operation you plan to run. A smaller payload can still take longer to scan or reconstruct.
 
-## Reuse spare codes explicitly
+## Use a spare code for a missing report
 
-A subscription can have a start month and an open end date. Use `.None` for the end month until the customer cancels.
+A sensor can report an offline, weak or good connection. A missed check means the server has not received a report.
 
-`Option<Month>` normally takes four payload bits plus a presence bit. With a niche, code 12 stands for `.None` and codes 13 to 15 remain invalid. Append this example to `dates.blood` to fit two optional months in one byte.
+Append this example to `inventory.blood`.
 
 ```blood
-@derive(Copy, refine.BitPacked)
-struct Window {
+@derive(Copy)
+enum Link { Offline, Weak, Good }
+
+@derive(Copy, refine.PackedWord)
+struct Reading {
     @refine.BitPacked(niche)
-    start: Option<Month>,
-    @refine.BitPacked(niche)
-    end: Option<Month>,
+    signal: Option<Link>,
 }
 
-test "use spare month codes" {
-    let window = Window { start: .Some(1), end: .None }
-    assert std.mem.size_of<Window.Packed>() == 1
-    assert window.pack().unpack() is .Some(w) && w.end is .None
+test "distinguish an outage from a missing report" {
+    let outage = Reading { signal: .Some(.Offline) }
+    let missing = Reading { signal: .None }
+    assert Reading.packed_bits() == 2
+    assert outage.pack().raw() == 0
+    assert missing.pack().raw() == 3
+    assert Reading.from_raw(3) is .Some(x) && x.signal is .None
 }
 ```
 
-[Optional strings](STRING_NICHES.md) support inferred layouts and explicit patterns. Explicit prefix/bytes attributes require a non-optional field.
+| `00` | `01` | `10` | `11` |
+| --- | --- | --- | --- |
+| Offline | Weak | Good | No report |
 
-If a rule change uses every code, the annotation fails to compile. For a whole record, `Date.niche()` returns an optional reserved word. Assign meaning only to a marker you explicitly chose. Other decode failures still indicate invalid input.
+Without `niche`, Refine adds a third bit for absence. Both layouts fit in a byte. [Compare their Dense storage](https://dava96.github.io/refine/#options) to see the difference across many reports.
+
+## Explore the other examples
+
+- [Product codes](https://dava96.github.io/refine/#skuDemo) use a [pattern](PATTERNS.md) to store `SKU-003417` as 3,417.
+- [Order states](https://dava96.github.io/refine/#orders) show how a [decode table](PRECOMPUTE.md) handles invalid codes.
+- [Time per build](https://dava96.github.io/refine/#payback) compares direct decoding with a table for orders and regional routes.
+- [File paths](https://dava96.github.io/refine/#pathsDemo) show when a [shared suffix](AFFIX.md) saves space.
 
 ## Validation and compatibility
 
 - Use `try_pack()` if an explicit storage format can exclude a valid application value. `pack()` asserts that the value fits.
-- Use `Date.from_raw(bits)` for external words and `packed.unpack()` for a packed value. Both return an option. A width check alone cannot establish that a code meets its refinement.
+- Use `Stock.from_raw(bits)` for external words and `packed.unpack()` for a packed value. Both return an option. A width check alone cannot establish that a code meets its refinement.
 - [Encoding metadata](METADATA.md) describes layout and ordering. Additional business rules can reject codes within the storage grammar.
 - [Precomputed decoding](PRECOMPUTE.md) is opt-in for records up to 12 bits. It trades build time and table space for fewer repeated decoding steps.
 - Field order, rules and package changes can alter the encoding. Version persistent formats separately and rebuild consumers together.

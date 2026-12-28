@@ -6,19 +6,23 @@ Use one derive or the other. Use PackedWord only when a generic consumer
 needs the trait. For exact byte arrays keep BitPacked.
 
 ```blood
-type Month = u8 where self >= 1 && self <= 12
-type Year = u16 where self >= 2000 && self <= 2099
+@derive(Copy)
+enum Link { Offline, Weak, Good }
 
 @derive(Copy, refine.PackedWord)
-struct Period {
-    year: Year,
+struct Reading {
     @refine.BitPacked(niche)
-    month: Option<Month>,
+    signal: Option<Link>,
 }
 
 fn checked_code<T: refine.Word>(x: T) -> Option<u64> {
     if !refine.Word.accepts<T>(x) { return .None }
     .Some(refine.Word.encode<T>(x))
+}
+
+test "encode a missing report through Word" {
+    let missing = Reading { signal: .None }
+    assert checked_code<Reading>(missing) is .Some(raw) && raw == 3
 }
 ```
 
