@@ -1,0 +1,81 @@
+namespace options
+
+@derive(Copy)
+enum Link { Offline, Weak, Good }
+
+@derive(Copy, refine.PackedWord)
+struct Reading {
+    @refine.BitPacked(niche)
+    signal: Option<Link>,
+}
+
+@derive(Copy, refine.BitPacked)
+struct Tagged { signal: Option<Link> }
+
+test "no report differs from a reported outage" {
+    let missing = Reading { signal: .None }
+    let offline = Reading { signal: .Some(.Offline) }
+    assert missing.pack().raw() == 3 && offline.pack().raw() == 0
+    assert Reading.from_raw(3) is .Some(x) && x.signal is .None
+    assert Reading.from_raw(0) is .Some(y) && y.signal is .Some(.Offline)
+    assert Reading.packed_bits() == 2 && Tagged.packed_bits() == 3
+    let tagged = Tagged { signal: .None }
+    assert tagged.pack().raw() == 4
+}
+
+test "checked decoding accepts only the four signal codes" {
+    for i in 0u64..256 {
+        if refine.Word.from_raw<Reading>(i) is .Some(x) {
+            assert i < 4 && x.pack().raw() == i
+            let t = Tagged { signal: x.signal }
+            assert t.pack().raw() == (if i == 3 { 4u64 } else { i })
+        } else { assert i >= 4 }
+    }
+}
+
+type Status = str where self == "OPEN" || self == "PAID" || self == "VOID"
+
+@derive(refine.PackedWord)
+struct Label { status: Status }
+
+const LABELS: refine.DecodeTable<Label> = refine.precompute_word<Label>()
+
+test "look up a packed status" {
+    assert LABELS.get(1) is .Some(x) && x.status == "PAID"
+    assert LABELS.get(3) is .None
+}
+
+type BloodFile = str where str.ends_with(self,".blood")
+@derive(refine.Affixed)
+struct Source { path: BloodFile }
+
+test "share an extension" {
+    let files = Source.pool()
+    assert files.append("main.blood")
+    assert !files.append("notes.md")
+    assert files.append("猫.blood")
+    assert files.len() == 2 && files.middle_bytes() == 7
+    assert files.payload_bytes() == 15
+    let .Some(path) = files.get(1) else { assert false; return }
+    assert Source.from_text(move path) is .Some(x) && x.path == "猫.blood"
+}
+
+test "table and checked decoder agree on all codes" {
+    for code in 0u64..256 {
+        if Label.from_raw(code) is .Some(x) {
+            assert code < 3 && LABELS.get(code) is .Some(y) && x.status == y.status
+        } else { assert code >= 3 && LABELS.get(code) is .None }
+    }
+    assert LABELS.get(0) is .Some(a) && a.status == "OPEN"
+    assert LABELS.get(2) is .Some(b) && b.status == "VOID"
+}
+
+type ImageFile = str where str.ends_with(self,".png")
+@derive(refine.Affixed)
+struct Image { path: ImageFile }
+
+test "short suffix pays for its offset" {
+    let files = Image.pool()
+    assert files.append("red.png") && !files.append("red.blood")
+    assert files.payload_bytes() == 7
+}
