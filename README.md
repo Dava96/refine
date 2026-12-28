@@ -1,10 +1,10 @@
 # Refine 0.1.0
 
-Refine uses the `where` rules in your Blood types to calculate how many bits each field needs. You can keep your existing structs and derive a compact format for storage.
+Refine uses refinement types in Blood to pack values into fewer bits. Developers can keep their existing structs and use ranges, fixed text and string patterns to reduce storage and memory use. Smaller records can also speed up scans.
 
 Tested with Blood 0.0.23. Refine uses only the standard library. Its host capability list is empty.
 
-[Interactive demo](https://dava96.github.io/refine/) · [API reference](API.md) · [Benchmarks and trade-offs](BENCHMARKS.md) · [String layouts](STRINGS.md)
+[View the visualisation](https://dava96.github.io/refine/) · [API reference](API.md) · [Benchmarks and trade-offs](BENCHMARKS.md) · [String layouts](STRINGS.md)
 
 ## Install
 
