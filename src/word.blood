@@ -1,0 +1,68 @@
+namespace refine
+
+/// A record representable in a single unsigned word. Storage providers must
+/// check accepts before encode, then store exactly width bits. Only pass codes
+/// from this same codec to decode_trusted. Use from_raw on external input.
+/// A hand-written implementation must ensure that all accepted values encode
+/// within width bits and round-trip. Zero bits is a valid width, up to 64.
+pub trait Word {
+    fn width() -> u64
+    fn accepts(x: Self) -> bool
+    fn encode(x: Self) -> u64
+    fn from_raw(bits: u64) -> Option<Self>
+    fn decode_trusted(bits: u64) -> Self
+}
+
+/// Generate the usual packed companion plus a package-neutral Word implementation.
+/// Keep @refine.BitPacked(...) on fields, including niche and pattern options.
+@deriver(refine.derive_word, attr_owner: refine.BitPacked, outputs: [
+    "struct {T}.Packed", "const {T}_REFINE_PATTERNS", "fn {T}.pack", "fn {T}.try_pack", "fn {T}.Packed.unpack",
+    "fn {T}.packed_bits", "fn {T}.spare_bits", "fn {T}.niche", "fn {T}.niche_at",
+    "fn {T}.Packed.raw", "fn {T}.from_raw", "struct {T}.Domains", "fn {T}.domains",
+    "struct {T}.Projection", "fn {T}.project_trusted", "fn {T}.Packed.project_trusted", "fn {T}.count_trusted", "impl refine.Word for {T}"
+], uses: [std.Option, refine.Word, refine.verify_word, refine.hit, refine.put_bits, refine.get_bits, refine.require_code, refine.decimal_rank, refine.rank_hex, refine.rank_ascii_case, refine.unrank_hex, refine.unrank_ascii_case, refine.mixed_step, refine.rank_bounded, refine.read_bounded, refine.restore_start, refine.restore_step, refine.restore_finish, refine.read_groups, refine.plan_try_encode, refine.plan_decode, refine.Pattern, refine.pattern_from_plan, refine.encode, refine.decode_text, refine.Domain, refine.fits_text, refine.text_bits, refine.read_text, refine.fixed_bits, refine.read_fixed, refine.fits_fixed, refine.w8, refine.w16, refine.w32, refine.n8, refine.n16, refine.n32,
+    refine.wi8, refine.wi16, refine.wi32, refine.wi64, refine.ni8, refine.ni16, refine.ni32, refine.ni64])
+pub trait PackedWord {}
+
+@budget(max_steps: 2000000)
+pub fn derive_word(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { generate(s,true)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}
+
+fn word_impl(mut b: std.meta.Builder, s: std.meta.Schema, row: std.meta.Ty, storage: std.meta.Scalar,
+    pack: std.meta.Expr, count: std.meta.Expr, opt: std.meta.Def, attempt: std.meta.Expr,
+    total: bool, from_raw: std.meta.Expr, valid: std.meta.Expr, restored: std.meta.Expr,
+    texts: Vec<std.meta.Expr>) -> std.meta.Item fails { std.meta.Refused } {
+    let trait_id = std.meta.declared_use(s,"refine.Word")?
+    let encoded = convert(mut b,s,storage,true,std.meta.field_expr(mut b,pack,"bits"))?
+    let fits_word = quote { true }
+    if !total {
+        let some = std.meta.push_pat(mut b,std.meta.PatNode.Variant { ty: opt, variant: "Some",
+            fields: [std.meta.PatField { name: "value", pat: std.meta.wild_pat(mut b) }] })
+        let yes = std.meta.arm(mut b,some,quote { true })
+        let no = std.meta.arm(mut b,std.meta.wild_pat(mut b),quote { false })
+        fits_word = std.meta.match_expr(mut b,attempt,[yes,no])
+    }
+    let wide = std.meta.u64_ty(mut b)
+    let obj = std.meta.param(mut b,0)
+    let string_ty = std.meta.push_ty(mut b,std.meta.TyNode.Str)
+    let verify = std.meta.declared_use(s,"refine.verify_word")?
+    let check = quote { $verify($valid) }
+    let decode = std.meta.block_tail(mut b,[check],restored)
+    for i in 0..texts.len() {
+        decode = std.meta.let_expr(mut b,std.meta.numbered("text",i),string_ty,texts[i],decode)
+    }
+    let decoded_word = std.meta.let_expr(mut b,"raw",wide,obj,decode)
+    std.meta.Item.Impl { trait_def: trait_id, self_type: row, fns: [
+        std.meta.ImplFn { name: "width", overflow: .Default, body: count },
+        std.meta.ImplFn { name: "accepts", overflow: .Default, body: fits_word },
+        std.meta.ImplFn { name: "encode", overflow: .Default, body: encoded },
+        std.meta.ImplFn { name: "from_raw", overflow: .Default, body: from_raw },
+        std.meta.ImplFn { name: "decode_trusted", overflow: .Default, body: decoded_word }
+    ] }
+}
+
+// Blood 0.0.23 cannot quote an assertion directly.
+pub fn verify_word(ok: bool) { assert ok }

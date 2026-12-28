@@ -1,0 +1,91 @@
+namespace refine
+
+/// Count matching elements without allocating a filtered collection.
+/// Use the generated project_trusted method only on known-valid records.
+pub fn count<T>(rows: [T], matches: |T| -> bool) -> u64 {
+    let n = 0u64
+    for row in rows { if matches(row) { n += 1 } }
+    n
+}
+
+/// Scan raw codes in row order. Reuse a word until the next field crosses
+/// its boundary, avoiding repeated index-to-bit multiplications and lookups.
+pub fn Dense.count(rows: Dense, matches: |u64| -> bool) -> u64 {
+    let n = 0u64
+    if rows.width == 0 {
+        for i in 0..rows.n { if matches(0) { n += 1 } }
+        return n
+    }
+    if rows.width == 64 { return count<u64>(rows.words()) { x => matches(x) } }
+    let word = 0u64
+    let shift = 0u64
+    // Four narrow codes fit in one aligned u64. Reuse the existing callback
+    // in logical row order, with no assumptions about its result or purity.
+    let consumed = 0u64
+    if rows.width <= 16 && rows.n >= 64 {
+        let groups = rows.n / 4
+        let stride = rows.width * 4
+        for group in 0u64..groups {
+            let x = rows.data[word] >> shift
+            let end = shift + stride
+            if end > 64 { x |= rows.data[word+1] << (64-shift) }
+            let hits = 0u64
+            for lane in 0u64..4 {
+                if matches((x >> (lane*rows.width)) & rows.mask) { hits += 1 }
+            }
+            n += hits
+            word += end >> 6
+            shift = end & 63
+        }
+        consumed = groups*4
+    }
+    for i in consumed..rows.n {
+        let x = rows.data[word] >> shift
+        let end = shift + rows.width
+        if end > 64 { x |= rows.data[word+1] << (64 - shift) }
+        if matches(x & rows.mask) { n += 1 }
+        word += end >> 6
+        shift = end & 63
+    }
+    n
+}
+
+// Blood 0.0.23 accepts a forwarded closure parameter in a generated Call,
+// but refuses a CallClosure expression in a derive plan.
+@inline(always)
+pub fn hit<T>(value: T, predicate: |T| -> bool) -> bool {
+    predicate(value)
+}
+
+fn count_method(mut b: std.meta.Builder, s: std.meta.Schema, name: str, packed: std.meta.Ty,
+    projection: std.meta.Ty, raw_ty: std.meta.Ty, view: std.meta.Expr, exact: bool,
+    storage: std.meta.Scalar) -> std.meta.Item fails { std.meta.Refused } {
+    let wide = std.meta.u64_ty(mut b)
+    let boolean = std.meta.push_ty(mut b,std.meta.TyNode.Bool)
+    let rows = std.meta.push_ty(mut b,std.meta.TyNode.Slice { elem: packed })
+    let predicate = std.meta.push_ty(mut b,std.meta.TyNode.Closure { ty: std.meta.ClosureType {
+        params: [std.meta.Binder.View { ty: projection }], ret: boolean, forwards_fails: false
+    } })
+    let seq = std.meta.param(mut b,0)
+    let pred = std.meta.param(mut b,1)
+    let total = std.meta.local(mut b,"total")
+    let row = std.meta.local(mut b,"row")
+    let bits = std.meta.field_expr(mut b,row,"bits")
+    let read = if exact { bits } else { convert(mut b,s,storage,true,bits)? }
+    let value = std.meta.let_expr(mut b,"raw",raw_ty,read,view)
+    let matched = std.meta.push_expr(mut b,std.meta.ExprNode.Call {
+        callee: std.meta.declared_use(s,"refine.hit")?, type_args: [projection], has_member: false,
+        member: "", args: [std.meta.read_arg(value),std.meta.read_arg(pred)]
+    })
+    // Increment by a literal so the optimizer can bound total by the slice
+    // length. Adding a callback result kept an overflow trap in the hot loop.
+    let body = quote { if $matched { $total = $total + 1u64 } }
+    let binder = std.meta.bind_pat(mut b,"row")
+    let scan = std.meta.push_expr(mut b,std.meta.ExprNode.For { each: std.meta.ForExpr {
+        ty: packed, binder, source: .Seq { access: .Read, seq }, else_body: .None, body
+    } })
+    let result = std.meta.block_tail(mut b,[scan],total)
+    let zero = std.meta.u64_lit(mut b,0)
+    let count = std.meta.let_expr(mut b,"total",wide,zero,result)
+    method(name,"count_trusted",[param("rows",rows,.Read),param("predicate",predicate,.Read)],wide,count)
+}

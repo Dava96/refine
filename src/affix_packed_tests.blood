@@ -1,0 +1,60 @@
+namespace affix_packed_tests
+
+type Token = str where (str.starts_with(self,"lib/") || str.starts_with(self,"src/")) &&
+    (str.ends_with(self,".abc") || str.ends_with(self,".xyz")) && str.len(self) == 12
+@derive(refine.Affixed)
+struct Entry { path: Token }
+
+type Label = str where self.len <= 5 && str.starts_with(self,"P:")
+@derive(refine.Affixed)
+struct Short { value: Label }
+
+type Constant = str where str.starts_with(self,"X") && self.len == 1
+@derive(refine.Affixed)
+struct Empty { value: Constant }
+
+type Full = str where str.ends_with(self,".") && self.len == 9
+@derive(refine.Affixed)
+struct Wide { value: Full }
+
+test "one stream combines prefix, UTF-8 and suffix across words" {
+    let rows = Entry.pool()
+    let strings: Vec<str> = ["lib/main.abc","src/猫!.xyz","src/🎸.abc","lib/éé.xyz"]
+    assert rows.packed_bits() is .Some(n) && n == 34
+    assert rows.selector_bits() == 2
+    for i in 0u64..129 {
+        assert rows.append(strings[i%4])
+        assert !rows.append("lib/abc.abc") && !rows.append("src/abcde.xyz")
+        assert !rows.append("dev/main.abc") && !rows.append("lib/main.zip")
+        assert rows.len() == i+1 && rows.middle_bytes() == (i+1)*4
+        assert rows.payload_bytes() == (((i+1)*34+63)/64)*8
+    }
+    for i in 0u64..129 {
+        assert rows.get(i) is .Some(s) && s == strings[i%4]
+    }
+    assert rows.get(129) is .None
+    rows.clear()
+    assert rows.payload_bytes() == 0 && rows.len() == 0 && rows.middle_bytes() == 0
+    assert rows.append(strings[2]) && rows.get(0) is .Some(t) && t == strings[2]
+}
+
+test "bounded middles retain zeros alongside their actual length" {
+    let rows = Short.pool()
+    assert rows.packed_bits() is .Some(n) && n == 26
+    for s in ["P:","P:a","P:a\0","P:a\0\0","P:猫"] {
+        assert rows.append(s) && rows.get(rows.len()-1) is .Some(text) && text == s
+    }
+    assert !rows.append("P:🎸") && !rows.append("Q:a")
+    assert rows.len() == 5 && rows.middle_bytes() == 9
+}
+
+test "packed affixes handle zero and sixty-four bit extremes" {
+    let same = Empty.pool()
+    assert same.packed_bits() is .Some(n) && n == 0
+    assert same.append("X") && same.get(0) is .Some(first) && first == "X"
+    assert same.payload_bytes() == 0 && same.get(1) is .None
+    let all = Wide.pool()
+    assert all.packed_bits() is .Some(bits) && bits == 64
+    assert all.append("🎸🎸.") && all.get(0) is .Some(pair) && pair == "🎸🎸."
+    assert all.payload_bytes() == 8
+}

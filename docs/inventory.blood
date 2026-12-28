@@ -1,0 +1,48 @@
+namespace inventory
+
+type Units = u16 where self <= 1000
+
+@derive(Copy, refine.BitPacked)
+struct Stock {
+    units: Units,
+    paused: bool,
+}
+
+test "every combination round trips through the packed word" {
+    assert Stock.packed_bits() == 11
+    assert std.mem.size_of<Stock>() == 4
+    assert std.mem.size_of<Stock.Packed>() == 2
+    for word in 0u64..65536 {
+        if Stock.from_raw(word) is .Some(row) {
+            assert word < 2048 && word%1024 <= 1000
+            assert row.units == (word%1024).to_u16()
+            assert row.paused == (word >= 1024)
+            assert row.pack().raw() == word
+        } else { assert word >= 2048 || word%1024 > 1000 }
+    }
+}
+
+test "the sixth row crosses a word boundary" {
+    let rows = refine.Dense.new(Stock.packed_bits(),6)
+    for i in 0u64..6 {
+        let item = Stock { units: Units((i+1).to_u16()), paused: i == 5 }
+        assert rows.push(item.pack().raw())
+    }
+    assert rows.words().len() == 2
+    let .Some(word) = rows.get(5) else { assert false; return }
+    assert word == 1030
+    assert Stock.from_raw(word) is .Some(last) && last.units == 6 && last.paused
+}
+
+test "word display matches every possible sixth shelf" {
+    for raw in 0u64..2048 {
+        if Stock.from_raw(raw) is .Some(item) {
+            let rows = refine.Dense.new(11,6)
+            for j in 1u64..6 { assert rows.push(j) }
+            assert rows.push(item.pack().raw())
+            let base = 1u64 | (2u64 << 11) | (3u64 << 22) | (4u64 << 33) | (5u64 << 44)
+            assert rows.words()[0] == (base | ((raw%512) << 55))
+            assert rows.words()[1] == raw/512
+        }
+    }
+}

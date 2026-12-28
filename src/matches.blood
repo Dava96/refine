@@ -1,0 +1,122 @@
+namespace refine
+
+// Recognition uses bounded reads only, so Blood can check it inside a where rule.
+struct Atom {
+    low: u64,
+    high: u64,
+    below64: u64,
+    above63: u64,
+    options: Vec<str>,
+}
+
+pub struct Pattern {
+    priv program: str,
+    priv machine_size: u64,
+    priv atoms: Vec<Atom>,
+    priv maximum: u64,
+}
+
+/// Compile once in a const. Invalid or unsupported patterns yield None.
+pub fn pattern(source: str) -> Option<Pattern> {
+    let .Some(plan) = pattern_compile(source) else { return .None }
+    pattern_from_plan(plan)
+}
+
+/// Validate external plan bytes once. Keep the resulting pattern for reuse.
+pub fn pattern_from_plan(plan: str) -> Option<Pattern> {
+    if plan.len() == 0 { return .None }
+    if is_machine(plan) {
+        let .Some(size) = automaton_size(plan) else { return .None }
+        return .Some(Pattern { program: plan.clone(), machine_size: size, atoms: [], maximum: 0 })
+    }
+    let atoms: Vec<Atom> = []
+    let cursor = Cursor {}
+    while cursor.at < plan.len() {
+        let before = cursor.bytes
+        let .Some(g) = advance(mut cursor,plan) else { return .None }
+        let high = cursor.bytes-before
+        let low = if g.variable { g.minimum } else { high }
+        let below64 = 0u64
+        let above63 = 0u64
+        let options: Vec<str> = []
+        if g.base == CHOICE {
+            let at = g.table
+            for k in 0..g.size {
+                let n = plan.byte(at).to_u64()
+                let text = ""
+                for j in 0..n { text.push_byte(plan.byte(at+1+j) & 127) }
+                options.push(move text)
+                at += n+1
+            }
+        } else {
+            for k in 0..g.radix {
+                let c = if g.table == 0 { g.base+k.to_u8() } else { plan.byte(g.table+k) }
+                // Validated group alphabets use only printable ASCII.
+                if c < 64 { below64 |= 1u64 << c.to_u64() }
+                else { above63 |= 1u64 << (c.to_u64() & 63) }
+            }
+        }
+        atoms.push(Atom { low, high, below64, above63, options: move options })
+    }
+    .Some(Pattern { program: plan.clone(), machine_size: 0, atoms: move atoms, maximum: cursor.bytes })
+}
+
+priv fn accepts_atom(s: str, pos: u64, n: u64, atom: Atom) -> bool {
+    if atom.options.len() != 0 {
+        for text in atom.options {
+            if text.len() == n && equal_part(s,pos,text,0,n) { return true }
+        }
+        return false
+    }
+    for j in 0..n {
+        let c = s.byte(pos+j).to_u64()
+        if c >= 128 { return false }
+        let mask = if c < 64 { atom.below64 } else { atom.above63 }
+        if mask & (1u64 << (c & 63)) == 0 { return false }
+    }
+    true
+}
+
+pub fn matches(s: str, compiled: Option<Pattern>) -> bool {
+    if compiled is .Some(p) {
+        if p.machine_size != 0 { return automaton_matches(s,p.program) }
+        if s.len() > p.maximum { return false }
+        let missing = p.maximum-s.len()
+        let pos = 0u64
+        for atom in p.atoms {
+            let n = atom.high
+            if atom.low != atom.high {
+                if missing > atom.high-atom.low { return false }
+                n -= missing
+            }
+            if n > s.len()-pos || !accepts_atom(s,pos,n,atom) { return false }
+            pos += n
+        }
+        return pos == s.len()
+    }
+    false
+}
+
+/// Validate and encode in the same pass. A bad input or absent plan returns None.
+pub fn encode(value: str, compiled: Option<Pattern>) -> Option<u64> {
+    if compiled is .Some(p) {
+        if p.machine_size != 0 { return rank_validated(value,p.program) }
+        return pack_pattern(value,p.program)
+    }
+    .None
+}
+
+/// Internal representation used by derives. Empty text cannot be a pattern match.
+pub fn decode_text(word: u64, compiled: Option<Pattern>) -> str {
+    if compiled is .Some(p) {
+        if p.machine_size != 0 { return unrank_validated(word,p.program,p.machine_size) }
+        return plan_decode(word,p.program)
+    }
+    ""
+}
+
+pub fn decode(word: u64, compiled: Option<Pattern>) -> Option<str> {
+    let result = decode_text(word,compiled)
+    if result.len() == 0 { return .None }
+    .Some(move result)
+}

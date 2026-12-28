@@ -1,0 +1,27 @@
+namespace refine_tests
+
+@derive(Copy)
+enum Colour { Red, Green, Blue }
+
+@derive(Copy, refine.BitPacked)
+struct Pixel {
+    colour: Colour,
+    @refine.BitPacked(niche)
+    tint: Option<Colour>,
+    visible: bool,
+}
+
+test "unit enums use dense ordinals and opt-in absence" {
+    let x = Pixel { colour: .Green, tint: .None, visible: true }
+    assert x.pack().raw() == 29
+    assert Pixel.from_raw(29) is .Some(p) && p.colour is .Green && p.tint is .None && p.visible
+    assert Pixel.from_raw(3) is .None && Pixel.from_raw(256) is .None
+    let info = Pixel.domains().tint
+    assert info.bits == 2 && info.niches == 1 && info.offset == 2 && info.width == 2
+    assert info.cardinality() is .Some(n) && n == 3
+    for i in 0u64..256 {
+        if Pixel.from_raw(i) is .Some(v) {
+            assert i < 32 && (i & 3) != 3 && v.pack().raw() == i
+        } else { assert i >= 32 || (i & 3) == 3 }
+    }
+}

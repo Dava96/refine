@@ -1,0 +1,81 @@
+namespace word_tests
+
+type Month = u8 where self >= 1 && self <= 12
+type Year = u16 where self >= 2000 && self <= 2099
+
+@derive(Copy,refine.PackedWord)
+struct Period {
+    year: Year,
+    @refine.BitPacked(niche)
+    month: Option<Month>,
+}
+
+test "word codec agrees with the companion on every eleven-bit input" {
+    assert refine.Word.width<Period>() == 11
+    let accepted = 0u64
+    for raw in 0u64..2048 {
+        if refine.Word.from_raw<Period>(raw) is .Some(x) {
+            assert refine.Word.accepts<Period>(x)
+            assert refine.Word.encode<Period>(x) == raw
+            assert Period.from_raw(raw) is .Some(y) && y.pack().raw() == raw
+            assert refine.Word.decode_trusted<Period>(raw).pack().raw() == raw
+            accepted += 1
+        } else { assert Period.from_raw(raw) is .None }
+    }
+    assert accepted == 1300
+    assert refine.Word.from_raw<Period>(std.u64.MAX) is .None
+}
+
+type Always = u8 where self == 42
+type Full = u64 where self >= 0
+@derive(Copy,refine.PackedWord)
+struct Zero { x: Always }
+@derive(Copy,refine.PackedWord)
+struct Wide { x: Full }
+
+test "zero and full-width word codecs agree with checked conversions" {
+    assert refine.Word.width<Zero>() == 0 && refine.Word.width<Wide>() == 64
+    assert refine.Word.encode<Zero>(.{ x: 42 }) == 0
+    assert refine.Word.from_raw<Zero>(1) is .None
+    assert refine.Word.decode_trusted<Zero>(0).x == 42
+    assert refine.Word.from_raw<Wide>(std.u64.MAX) is .Some(v) && v.x == std.u64.MAX
+    assert refine.Word.encode<Wide>(.{ x: std.u64.MAX }) == std.u64.MAX
+}
+
+type Text = str where self.len() == 2
+type Restricted = str where self.len() == 2 && self != "A2"
+@derive(refine.PackedWord)
+struct TwoFields {
+    @refine.BitPacked(pattern: "A[0-2]")
+    code: Restricted,
+    @refine.BitPacked(prefix: "B", bytes: 1)
+    name: Text,
+}
+
+test "word decoder checks the original rule and all byte values" {
+    for raw in 0u64..1024 {
+        let code = raw % 4
+        let valid = code < 2 && raw / 4 < 128
+        if refine.Word.from_raw<TwoFields>(raw) is .Some(x) {
+            assert valid && refine.Word.accepts<TwoFields>(x)
+            assert x.code == (if code == 0 { "A0" } else { "A1" })
+            assert std.text.starts_with(x.name,"B") && str.byte(x.name,1).to_u64() == raw / 4
+            assert refine.Word.encode<TwoFields>(x) == raw
+            assert refine.Word.decode_trusted<TwoFields>(raw).pack().raw() == raw
+        } else { assert !valid }
+    }
+    assert !refine.Word.accepts<TwoFields>(.{ code: Restricted("A9"), name: Text("B0") })
+    assert !refine.Word.accepts<TwoFields>(.{ code: Restricted("A0"), name: Text("X0") })
+}
+
+type Kind = str where self == "A" || self == "B"
+@derive(refine.PackedWord)
+struct Reversed {
+    @refine.BitPacked(pattern: "B|A")
+    value: Kind,
+}
+
+test "switching to PackedWord preserves BitPacked attributes and wire ordering" {
+    assert Reversed.from_raw(0) is .Some(x) && x.value == "B"
+    assert refine.Word.from_raw<Reversed>(1) is .Some(y) && y.value == "A"
+}

@@ -1,0 +1,94 @@
+namespace refine
+
+/// Fixed-width unsigned codes, packed low bit first across u64 boundaries.
+/// Width zero represents a sequence of zeros without allocating payload.
+pub struct Dense {
+    priv data: Vec<u64>,
+    priv n: u64,
+    priv width: u64,
+    priv mask: u64,
+}
+
+// Split before multiplying so that even a large hint cannot wrap.
+fn dense_words(n: u64, width: u64) -> u64 {
+    (n / 64) * width + ((n % 64) * width + 63) / 64
+}
+
+pub fn Dense.try_new(width: u64, capacity: u64) -> Option<Dense> {
+    if width > 64 || dense_words(capacity,width) > std.u64.MAX / 8 { return .None }
+    .Some(Dense.new(width,capacity))
+}
+
+pub fn Dense.new(width: u64, capacity: u64) -> Dense {
+    assert width <= 64
+    let count = dense_words(capacity,width)
+    assert count <= std.u64.MAX / 8
+    let mask = if width == 0 { 0u64 } else { std.u64.MAX >> (64 - width) }
+    Dense { data: Vec.with_capacity<u64>(count), n: 0, width, mask }
+}
+
+pub fn Dense.len(v: Dense) -> u64 { v.n }
+pub fn Dense.bits(v: Dense) -> u64 { v.width }
+pub fn Dense.words(v: Dense) -> [u64] from { v } { v.data.view_of() }
+pub fn Dense.fits(v: Dense, x: u64) -> bool { x <= v.mask }
+
+pub fn Dense.get(v: Dense, i: u64) -> Option<u64> {
+    if i >= v.n { return .None }
+    if v.width == 0 { return .Some(0) }
+    let tail = (i % 64) * v.width
+    let j = (i / 64) * v.width + tail / 64
+    let shift = tail % 64
+    let x = v.data[j] >> shift
+    if shift + v.width > 64 { x |= v.data[j+1] << (64 - shift) }
+    .Some(x & v.mask)
+}
+
+pub fn Dense.set(mut v: Dense, i: u64, x: u64) -> bool {
+    if i >= v.n || !v.fits(x) { return false }
+    if v.width == 0 { return true }
+    let tail = (i % 64) * v.width
+    let j = (i / 64) * v.width + tail / 64
+    let shift = tail % 64
+    v.data[j] = (v.data[j] & ~(v.mask << shift)) | (x << shift)
+    if shift + v.width > 64 {
+        let low = 64 - shift
+        v.data[j+1] = (v.data[j+1] & ~(v.mask >> low)) | (x >> low)
+    }
+    true
+}
+
+pub fn Dense.push(mut v: Dense, x: u64) -> bool {
+    if !v.fits(x) || v.n == std.u64.MAX { return false }
+    // Unused bits in the last word are always zero, including after removal.
+    // Appending never needs to clear an old field or locate it from scratch.
+    if v.width != 0 {
+        let shift = ((v.n % 64) * v.width) % 64
+        let words = v.data.len()
+        if (shift == 0 || shift + v.width > 64) && words >= std.u64.MAX / 8 { return false }
+        if shift == 0 {
+            v.data.push(x)
+        } else {
+            v.data[words-1] = v.data[words-1] | (x << shift)
+            if shift + v.width > 64 { v.data.push(x >> (64-shift)) }
+        }
+    }
+    v.n += 1
+    true
+}
+
+pub fn Dense.swap_remove(mut v: Dense, i: u64) -> bool {
+    if i >= v.n { return false }
+    let last = v.n - 1
+    if i != last {
+        let .Some(x) = v.get(last) else { return false }
+        if !v.set(i,x) { return false }
+    }
+    v.n = last
+    let count = dense_words(last,v.width)
+    v.data.truncate(count)
+    let used = ((last % 64) * v.width) % 64
+    if used != 0 { v.data[count-1] = v.data[count-1] & ((1u64 << used) - 1) }
+    true
+}
+
+pub fn Dense.clear(mut v: Dense) { v.data.clear(); v.n = 0 }

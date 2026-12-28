@@ -1,0 +1,52 @@
+namespace proof_guard_tests
+
+type File = str where str.starts_with(self,"src/") && self.len == 11 && str.ends_with(self,".blood")
+type Blank = str where self.len == 0
+type Restricted = str where str.len(self) == 1 && std.enc.is_lower_hex(self) && self != "b"
+type ReservedFile = str where self.len == 3 && str.ends_with(self,".x") && self != "Q.x"
+
+@derive(refine.BitPacked)
+struct MayHaveFile { path: Option<File>, empty: Option<Blank> }
+
+@derive(refine.PackedWord)
+struct Guarded { digit: Restricted, path: ReservedFile }
+
+@derive(refine.BitPacked)
+struct Overridden {
+    @refine.BitPacked(pattern: "[a-z]")
+    digit: Restricted,
+}
+
+type Named = str where self == "B" || self == "C"
+@derive(refine.BitPacked)
+struct Explicit {
+    @refine.BitPacked(pattern: "[A-Z]")
+    letter: Named,
+}
+
+test "fixed nonempty sentinel and zero-width empty value retain distinct option markers" {
+    assert MayHaveFile.packed_bits() == 10
+    for raw in 0u64..1024 {
+        let slot = raw & 511
+        if MayHaveFile.from_raw(raw) is .Some(row) {
+            assert row.pack().raw() == raw
+            if row.path is .Some(path) {
+                assert slot < 128 && str.byte(path,4).to_u64() == slot
+            } else { assert slot == 256 }
+            if row.empty is .Some(value) {
+                assert raw < 512 && value == ""
+            } else { assert raw >= 512 }
+        } else { assert slot >= 128 && slot != 256 }
+    }
+}
+
+test "an explicit override or an extra exclusion keeps the full original refinement" {
+    assert Guarded.from_raw(11) is .None
+    assert Guarded.from_raw(81<<4) is .None
+    assert Guarded.from_raw(10+(80<<4)) is .Some(row) && row.digit == "a" && row.path == "P.x"
+    assert Explicit.from_raw(0) is .None
+    assert Explicit.from_raw(1) is .Some(b) && b.letter == "B"
+    assert Overridden.from_raw(0) is .Some(a) && a.digit == "a"
+    assert Overridden.from_raw(1) is .None
+    assert Overridden.from_raw(6) is .None
+}

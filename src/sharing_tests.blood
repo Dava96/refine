@@ -1,0 +1,50 @@
+namespace refine
+
+type ShareAny = str where self.len() > 0
+type ShareRestricted = str where self != "ABB"
+@derive(BitPacked)
+struct MixedFormats {
+    @BitPacked(pattern: "(A|AB)(B|BB)") first: ShareAny,
+    @BitPacked(pattern: "[0-1]") digit: ShareAny,
+    @BitPacked(pattern: "(C|CD)(D|DD)") other: ShareAny,
+    @BitPacked(pattern: "(A|AB)(B|BB)") last: ShareRestricted,
+    @BitPacked(pattern: "[0-1]") end: ShareAny,
+}
+
+test "nonadjacent repeated machine and simple plans retain independent positions and rules" {
+    assert MixedFormats_REFINE_PATTERNS.len() == 2
+    assert MixedFormats.packed_bits() == 8
+    let ab: Vec<str> = ["AB","ABB","ABBB"]
+    let cd: Vec<str> = ["CD","CDD","CDDD"]
+    let digits: Vec<str> = ["0","1"]
+    for word in 0u64..256 {
+        let a = word & 3
+        let c = (word >> 3) & 3
+        let b = (word >> 5) & 3
+        let valid = a < 3 && c < 3 && (b == 0 || b == 2)
+        if MixedFormats.from_raw(word) is .Some(row) {
+            assert valid
+            assert row.first == ab[a] && row.last == ab[b] && row.other == cd[c]
+            assert row.digit == digits[(word >> 2) & 1] && row.end == digits[word >> 7]
+            assert row.try_pack() is .Some(p) && p.raw() == word
+        } else { assert !valid }
+    }
+    assert MixedFormats.from_raw(256) is .None
+}
+
+@BitPacked(exact)
+@derive(BitPacked)
+struct SharedBytes {
+    @BitPacked(pattern: "(A|AB)(B|BB)") first: ShareAny,
+    @BitPacked(pattern: "(A|AB)(B|BB)") last: ShareRestricted,
+}
+
+test "shared exact bytes still validate unused bits and reject narrower predicates" {
+    assert SharedBytes_REFINE_PATTERNS.len() == 1
+    for word in 0u64..256 {
+        let valid = (word & 3) < 3 && (word >> 2 == 0 || word >> 2 == 2)
+        if SharedBytes.from_raw([word.to_u8()]) is .Some(row) {
+            assert valid && row.pack().raw()[0] == word.to_u8()
+        } else { assert !valid }
+    }
+}

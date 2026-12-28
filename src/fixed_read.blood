@@ -1,0 +1,85 @@
+namespace refine
+
+// Derived only for validated fixed group plans. Keep the original alphabet
+// bytes. One extra compile-time byte per group replaces runtime width discovery.
+fn read_widths(plan: str) -> Option<str> {
+    let cursor = Cursor {}
+    let widths = ""
+    while cursor.at < plan.len() {
+        let op = plan.byte(cursor.at)
+        if op >= CHOICE && op < 32 { return .None }
+        let bits = cursor.bits
+        let .Some(g) = advance(mut cursor,plan) else { return .None }
+        if g.variable { return .None }
+        if op < 32 { widths.push_byte((cursor.bits-bits).to_u8() & 127) }
+    }
+    if widths.len() == 0 { return .None }
+    .Some(move widths)
+}
+
+/// Generated-code helper for fixed groups. The caller supplies the matching
+/// compile-time plan and width string. An empty result signals invalid input.
+pub fn read_groups(word: u64, plan: str, widths: str) -> str {
+    let bytes: [u8; 128] = [0; 128]
+    let pos = 0u64
+    let used = 0u64
+    let index = 0u64
+    let at = 0u64
+    while at < plan.len() {
+        let op = plan.byte(at)
+        at += 1
+        if pos >= 128 { return "" }
+        if op >= 32 && op <= 126 {
+            bytes[pos] = op
+            pos += 1
+            continue
+        }
+        if index >= widths.len() { return "" }
+        let width = widths.byte(index).to_u64()
+        index += 1
+        if width > 64-used { return "" }
+        let code = if width == 0 { 0u64 } else { (word >> used) & (std.u64.MAX >> (64-width)) }
+        used += width
+        if op == UPPER || op == LOWER {
+            if code >= 26 { return "" }
+            bytes[pos] = (if op == UPPER { 65u8 } else { 97u8 }) + code.to_u8()
+            pos += 1
+            continue
+        }
+        let n = op.to_u64()
+        let radix = 10u64
+        if op == CLASS {
+            if plan.len()-at < 2 { return "" }
+            n = plan.byte(at).to_u64()
+            radix = plan.byte(at+1).to_u64()
+            at += 2
+            if radix == 0 || radix > plan.len()-at { return "" }
+        } else if op > 19 { return "" }
+        if n == 0 || n > 19 || n > 128-pos { return "" }
+        pos += n
+        if op == CLASS && (radix & (radix-1)) == 0 {
+            // No division for common power-of-two classes, including singleton.
+            let bits = 63u64-std.u64.leading_zeros(radix)
+            for i in 0u64..n {
+                bytes[pos-1-i] = plan.byte(at+(code & (radix-1)))
+                code >>= bits
+            }
+        } else if op == CLASS {
+            for i in 0u64..n {
+                bytes[pos-1-i] = plan.byte(at+code%radix)
+                code /= radix
+            }
+        } else {
+            for i in 0u64..n {
+                bytes[pos-1-i] = 48u8 + (code%10).to_u8()
+                code /= 10
+            }
+        }
+        // The remaining quotient detects every hole, including a singleton class.
+        if code != 0 { return "" }
+        if op == CLASS { at += radix }
+    }
+    if index != widths.len() || (used < 64 && word >> used != 0) { return "" }
+    if (try std.text.from_utf8_slice(bytes[0..pos])).ok() is .Some(s) { return s }
+    ""
+}

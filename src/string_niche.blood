@@ -1,0 +1,86 @@
+namespace refine
+
+struct Exclusion { base: str, rejected: str }
+
+// Recognise a final, unconditional inequality. Never read a literal containing
+// "&&" as a condition, or infer an exclusion across a disjunction.
+fn exclusion(rule: str) -> Option<Exclusion> {
+    if rule.len() == 0 || rule.byte(rule.len()-1) != 34 { return .None }
+    let start = 0u64
+    let end = 0u64
+    let quoted = false
+    let depth = 0u64
+    for j in 0..rule.len() {
+        let c = rule.byte(j)
+        if c == 92 || c > 126 || c < 32 { return .None }
+        if c == 34 { quoted = !quoted; continue }
+        if quoted { continue }
+        if c == 124 { return .None }
+        if c == 40 { depth += 1 }
+        if c == 41 {
+            if depth == 0 { return .None }
+            depth -= 1
+        }
+        if depth == 0 && c == 38 && j+1 < rule.len() && rule.byte(j+1) == 38 {
+            end = j
+            start = j+2
+        }
+    }
+    if quoted || depth != 0 { return .None }
+    let i = start
+    if !token(rule,mut i,"self") || !token(rule,mut i,"!=") || !token(rule,mut i,"\"") { return .None }
+    let rejected = ""
+    while i < rule.len() && rule.byte(i) != 34 {
+        let c = rule.byte(i)
+        if c == 36 { return .None }
+        rejected.push_byte(c & 127)
+        i += 1
+    }
+    if i >= rule.len() { return .None }
+    i += 1
+    skip(rule,mut i)
+    if i != rule.len() { return .None }
+    let base = ""
+    while end > 0 && rule.byte(end-1) == 32 { end -= 1 }
+    for j in 0..end { base.push_byte(rule.byte(j) & 127) }
+    .Some(Exclusion { base: move base, rejected: move rejected })
+}
+
+@derive(Copy)
+struct TextSlot { offset: u64, width: u64, missing: u64, payload: u64 }
+
+// Only reserve codes that the *original* predicate rules out. Default
+// absence still has its own high bit, with a canonical zero payload.
+priv fn text_slot(mut plan: Layout, field: str, bits: u64, maybe: bool, niche: bool,
+    excluded: Option<u64>, unused: Option<u64>) -> TextSlot fails { std.meta.Refused } {
+    let missing = 0u64
+    let width = bits
+    if niche {
+        if excluded is .Some(code) { missing = code }
+        else if unused is .Some(code) { missing = code }
+        else { fail std.meta.Refused { field: field.clone(), reason: "no proven spare string code, remove niche or exclude an encodable literal" } }
+    } else if maybe {
+        if bits == 64 { fail std.meta.Refused { field: field.clone(), reason: "optional string plus presence bit exceeds 64 bits" } }
+        missing = 1u64 << bits
+        width += 1
+    }
+    let offset = place(mut plan,field,width,0,0)?
+    TextSlot { offset, width, missing, payload: bits }
+}
+
+fn text_metadata(mut b: std.meta.Builder, domain: std.meta.Def, d: Domain,
+    slot: TextSlot, removed: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let result = d.clone()
+    if removed {
+        if result.last == 0 { fail std.meta.Refused { field: "", reason: "exclusion removes the entire string domain" } }
+        result.last -= 1
+        result.high = result.last
+        result.niches += 1
+    }
+    result.width = slot.width
+    result.optional = true
+    result.ordered = false
+    result.contiguous = d.contiguous && ((removed && slot.width == slot.payload) ||
+        (!removed && slot.missing == d.last+1))
+    emit_domain(mut b,domain,result)
+}

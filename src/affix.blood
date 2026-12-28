@@ -1,0 +1,213 @@
+namespace refine
+
+/// Append-only shared affixes. Ordinary pools store middle bytes and
+/// offsets. For suitable length refinements, one Dense row holds the
+/// pair selector, optional middle length and UTF-8 bytes.
+pub struct AffixPool {
+    priv prefixes: Vec<str>,
+    priv suffixes: Vec<str>,
+    priv selectors: Dense,
+    priv data: Vec<u8>,
+    priv ends: Vec<u32>,
+    priv stride: u32 = 0,
+    priv limit: u64 = 0,
+    priv exact: bool = false,
+    priv packed: bool = false,
+    priv length_bits: u8 = 0,
+    priv selector_width: u8 = 0,
+    priv middle: u64 = 0,
+}
+
+pub fn AffixPool.new(prefix: str, suffix: str) -> AffixPool {
+    AffixPool { prefixes: [prefix.clone()], suffixes: [suffix.clone()],
+        selectors: Dense.new(0,0), data: [], ends: [] }
+}
+
+// Called by generated pool() for lists deduplicated at derive time.
+// Each absent side is represented by exactly one empty string.
+pub fn new_affix_choices(prefixes: Vec<str>, suffixes: Vec<str>) -> AffixPool {
+    assert prefixes.len() > 0 && prefixes.len() <= 32
+    assert suffixes.len() > 0 && suffixes.len() <= 32
+    let width = space(prefixes.len()*suffixes.len()-1).bits
+    AffixPool { prefixes: prefixes.clone(), suffixes: suffixes.clone(),
+        selectors: Dense.new(width,0), selector_width: width.to_u8(), data: [], ends: [] }
+}
+
+/// Generated-code helper. Width 65 selects ordinary variable storage
+/// with the same length filter. The derive supplies verified widths.
+pub fn sized_affix_pool(prefixes: Vec<str>, suffixes: Vec<str>, limit: u64,
+    exact: bool, width: u64, length_bits: u64) -> AffixPool {
+    assert prefixes.len() > 0 && prefixes.len() <= 32
+    assert suffixes.len() > 0 && suffixes.len() <= 32
+    let selector_width = space(prefixes.len()*suffixes.len()-1).bits
+    let packed = width <= 64
+    assert limit > 0 && length_bits <= 2 && (!packed || selector_width+length_bits <= width)
+    // Long equal-length middles need no directory of end offsets.
+    let stride = 0u64
+    if exact && !packed && prefixes[0].len() < limit && suffixes[0].len() < limit-prefixes[0].len() {
+        stride = limit-prefixes[0].len()-suffixes[0].len()
+        for item in prefixes { if item.len() != prefixes[0].len() { stride = 0 } }
+        for item in suffixes { if item.len() != suffixes[0].len() { stride = 0 } }
+    }
+    if stride > 4294967295 { stride = 0 }
+    let bits = if packed { width } else { selector_width }
+    AffixPool { prefixes: prefixes.clone(), suffixes: suffixes.clone(), selectors: Dense.new(bits,0),
+        data: [], ends: [], stride: stride.to_u32(), limit, exact, packed,
+        length_bits: length_bits.to_u8(), selector_width: selector_width.to_u8() }
+}
+
+pub fn AffixPool.len(pool: AffixPool) -> u64 {
+    if pool.packed || pool.stride.to_u64() != 0 { pool.selectors.len() } else { pool.ends.len() }
+}
+
+/// Logical UTF-8 bytes between the retained affixes.
+pub fn AffixPool.middle_bytes(pool: AffixPool) -> u64 {
+    if pool.packed { pool.middle } else { pool.data.len() }
+}
+
+/// None for separate byte storage. Some(0) means every row is identical.
+pub fn AffixPool.packed_bits(pool: AffixPool) -> Option<u64> {
+    if pool.packed { .Some(pool.selectors.bits()) } else { .None }
+}
+
+pub fn AffixPool.selector_bits(pool: AffixPool) -> u64 { pool.selector_width.to_u64() }
+
+/// Whole-word footprint of selectors in isolation. Packed pools interleave
+/// these bits with the middle, so payload_bytes counts the combined words.
+pub fn AffixPool.selector_bytes(pool: AffixPool) -> u64 {
+    dense_words(pool.len(),pool.selector_width.to_u64())*8
+}
+
+/// Live per-row storage, excluding shared affixes, headers and spare capacity.
+pub fn AffixPool.payload_bytes(pool: AffixPool) -> u64 {
+    pool.data.len() + pool.ends.len() * 4 + pool.selectors.words().len()*8
+}
+
+@inline(always)
+priv fn longest(choices: Vec<str>, value: str, prefix: bool) -> Option<u64> {
+    // With equal lengths, a first match is always a longest match.
+    if choices.len() == 2 && choices[0].len() == choices[1].len() {
+        if prefix {
+            if value.starts_with(choices[0]) { return .Some(0) }
+            if value.starts_with(choices[1]) { return .Some(1) }
+        } else {
+            if value.ends_with(choices[0]) { return .Some(0) }
+            if value.ends_with(choices[1]) { return .Some(1) }
+        }
+        return .None
+    }
+    let best: Option<u64> = .None
+    for i in 0..choices.len() {
+        if best is .Some(previous) && choices[i].len() <= choices[previous].len() { continue }
+        let matches = if prefix { value.starts_with(choices[i]) } else { value.ends_with(choices[i]) }
+        if matches { best = .Some(i) }
+    }
+    best
+}
+
+/// Return false without changing the pool on mismatch, overlap or offset overflow.
+pub fn AffixPool.append(mut pool: AffixPool, value: str) -> bool {
+    if pool.limit != 0 && (value.len() > pool.limit || (pool.exact && value.len() != pool.limit)) { return false }
+    let p = 0u64
+    let s = 0u64
+    if pool.selector_width.to_u64() == 0 {
+        if !value.starts_with(pool.prefixes[0]) || !value.ends_with(pool.suffixes[0]) { return false }
+    } else {
+        let .Some(first) = longest(pool.prefixes,value,true) else { return false }
+        let .Some(last) = longest(pool.suffixes,value,false) else { return false }
+        p = first
+        s = last
+    }
+    let start = pool.prefixes[p].len()
+    let tail = pool.suffixes[s].len()
+    if tail > value.len()-start { return false }
+    let count = value.len()-start-tail
+    let code = p * pool.suffixes.len() + s
+    if pool.packed {
+        let shift = pool.selector_width.to_u64()+pool.length_bits.to_u64()
+        if count > (pool.selectors.bits()-shift)/8 || count > std.u64.MAX-pool.middle { return false }
+        if !pool.exact {
+            if count >= 1u64 << pool.length_bits.to_u64() { return false }
+            code |= count << pool.selector_width.to_u64()
+        }
+        if count > 0 && value.len()-start >= 8 {
+            let view: [u8] = value
+            let mask = std.u64.MAX >> (64-count*8)
+            code |= (std.bytes.load_u64_le(view,start) & mask) << shift
+        } else {
+            for j in 0..count {
+                code |= value.byte(start+j).to_u64() << (shift+j*8)
+            }
+        }
+        if !pool.selectors.push(code) { return false }
+        pool.middle += count
+        return true
+    }
+    if count > 4294967295u64 - pool.data.len() { return false }
+    if pool.stride.to_u64() != 0 && count != pool.stride.to_u64() { return false }
+    if (pool.stride.to_u64() != 0 || pool.selector_width.to_u64() != 0) && !pool.selectors.push(code) { return false }
+    pool.data.push_str_range(value,start,count)
+    if pool.stride.to_u64() == 0 { pool.ends.push(pool.data.len().to_u32()) }
+    true
+}
+
+pub fn AffixPool.get(pool: AffixPool, index: u64) -> Option<str> {
+    if pool.packed { return read_affixed(pool,index) }
+    if index >= pool.len() { return .None }
+    let start = index*pool.stride.to_u64()
+    let end = start+pool.stride.to_u64()
+    if pool.stride.to_u64() == 0 {
+        if index != 0 { start = pool.ends[index-1].to_u64() }
+        end = pool.ends[index].to_u64()
+    }
+    let p = 0u64
+    let s = 0u64
+    if pool.selectors.bits() != 0 {
+        let .Some(slot) = pool.selectors.get(index) else { return .None }
+        if pool.suffixes.len() == 2 { p = slot >> 1; s = slot & 1 }
+        else { p = slot / pool.suffixes.len(); s = slot % pool.suffixes.len() }
+    }
+    let out = std.text.Builder.with_capacity(pool.prefixes[p].len() + (end - start) + pool.suffixes[s].len())
+    out.push_str(pool.prefixes[p])
+    try {
+        out.push_utf8(pool.data[start..end])?
+    } catch {
+        std.Malformed => return .None
+    }
+    out.push_str(pool.suffixes[s])
+    .Some(std.text.Builder.finish(move out))
+}
+
+pub fn AffixPool.clear(mut pool: AffixPool) {
+    pool.middle = 0
+    pool.data.clear()
+    pool.ends.clear()
+    pool.selectors.clear()
+}
+
+priv fn read_affixed(pool: AffixPool, index: u64) -> Option<str> {
+    let .Some(word) = pool.selectors.get(index) else { return .None }
+    let pair = word & ((1u64 << pool.selector_width.to_u64())-1)
+    let p = if pool.suffixes.len() == 2 { pair >> 1 } else { pair / pool.suffixes.len() }
+    let s = if pool.suffixes.len() == 2 { pair & 1 } else { pair % pool.suffixes.len() }
+    let prefix = pool.prefixes[p]
+    let suffix = pool.suffixes[s]
+    let n = if pool.exact { pool.limit-prefix.len()-suffix.len() }
+        else { (word >> pool.selector_width.to_u64()) & ((1u64 << pool.length_bits.to_u64())-1) }
+    let shift = pool.selector_width.to_u64()+pool.length_bits.to_u64()
+    let size = prefix.len()+n+suffix.len()
+    if size <= 128 {
+        let bytes: [u8; 128] = [0; 128]
+        for j in 0..prefix.len() { bytes[j] = prefix.byte(j) }
+        for j in 0..n { bytes[prefix.len()+j] = ((word >> (shift+8*j)) & 255).to_u8() }
+        for j in 0..suffix.len() { bytes[prefix.len()+n+j] = suffix.byte(j) }
+        return (try std.text.from_utf8_slice(bytes[0..size])).ok()
+    }
+    let middle: [u8; 8] = [0; 8]
+    for j in 0..n { middle[j] = ((word >> (shift+8*j)) & 255).to_u8() }
+    let out = std.text.Builder.with_capacity(size)
+    out.push_str(prefix)
+    try { out.push_utf8(middle[0..n])? } catch { std.Malformed => return .None }
+    out.push_str(suffix)
+    .Some(std.text.Builder.finish(move out))
+}

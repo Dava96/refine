@@ -1,0 +1,37 @@
+namespace refine
+
+test "signed parser rejects bad signs, out of range endpoints and unsupported remainders" {
+    let bad: Vec<str> = ["self >= -129", "self < -128", "127 < self", "self <= 128",
+        "self == --1", "self == +1", "self == -", "self > -1 && self < 0",
+        "self % -2 == 0", "self % 0 == 0", "self % 2 == 0", "self == 1 || self == -129"]
+    for rule in bad { assert analyze_integer(rule,255,128) is .None }
+    let bias = 9223372036854775808u64
+    assert analyze_integer("self == -9223372036854775809",std.u64.MAX,bias) is .None
+    assert analyze_integer("self == 9223372036854775808",std.u64.MAX,bias) is .None
+    assert analyze_integer("self == -9223372036854775808 || self == 9223372036854775807",std.u64.MAX,bias)
+        is .Some(e) && e.step == std.u64.MAX && e.last == 1
+    assert analyze_integer("-128 < self && 127 > self && self != -0",255,128)
+        is .Some(e) && e.low == 1 && e.high == 254 && e.excluded is .Some(n) && n == 128
+}
+
+type SignedEdge = i64 where self == -9223372036854775808 || self == 9223372036854775807
+type SignedStep = i8 where self == 100 || self == -100 || self == 0
+
+@derive(Copy, refine.BitPacked)
+struct SignedLimits { edge: SignedEdge, step: SignedStep }
+
+test "signed choices straddle zero and span the maximum unsigned stride" {
+    assert SignedLimits.packed_bits() == 3
+    assert SignedLimits.domains().edge.signed_bounds() is .Some(x)
+        && x.0 == std.i64.MIN && x.1 == std.i64.MAX
+    for code in 0u64..6 {
+        let .Some(x) = SignedLimits.from_raw(code) else { assert false; return }
+        assert x.pack().raw() == code
+        if code % 2 == 0 { assert x.edge == std.i64.MIN } else { assert x.edge == std.i64.MAX }
+        if code < 2 { assert x.step == -100 }
+        else if code < 4 { assert x.step == 0 }
+        else { assert x.step == 100 }
+    }
+    assert SignedLimits.from_raw(6) is .None && SignedLimits.from_raw(7) is .None
+    assert SignedLimits.from_raw(8) is .None && SignedLimits.from_raw(std.u64.MAX) is .None
+}

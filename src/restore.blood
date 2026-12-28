@@ -1,0 +1,71 @@
+namespace refine
+
+// Bound unrolling and temporary storage independently of the user's input.
+// All positions, widths, class offsets and divisors become constants.
+priv fn restore_mixed(mut b: std.meta.Builder, s: std.meta.Schema, plan: str,
+    part: std.meta.Expr, limit: u64) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    let scan = Cursor {}
+    while scan.at < plan.len() {
+        let .Some(g) = advance(mut scan,plan) else { return .None }
+        if g.variable || g.base == CHOICE || scan.bytes > limit { return .None }
+    }
+    if scan.bytes == 0 { return .None }
+    let start = std.meta.declared_use(s,"refine.restore_start")?
+    let step = std.meta.declared_use(s,"refine.restore_step")?
+    let finish = std.meta.declared_use(s,"refine.restore_finish")?
+    let total = std.meta.u64_lit(mut b,scan.bytes)
+    let program = std.meta.str_lit(mut b,plan)
+    let result = quote { $start($part) }
+    let cursor = Cursor {}
+    while cursor.at < plan.len() {
+        let pos = cursor.bytes
+        let bits = cursor.bits
+        let .Some(g) = advance(mut cursor,plan) else { return .None }
+        let first = std.meta.u64_lit(mut b,pos)
+        let end = std.meta.u64_lit(mut b,cursor.bytes)
+        let shift = std.meta.u64_lit(mut b,bits)
+        let mask = std.meta.u64_lit(mut b,g.mask)
+        let size = std.meta.u64_lit(mut b,g.size)
+        let radix = std.meta.u64_lit(mut b,g.radix)
+        let base = std.meta.u64_lit(mut b,g.base.to_u64())
+        let table = std.meta.u64_lit(mut b,g.table)
+        result = quote { $step($result,$first,$end,$shift,$mask,$size,$radix,$base,$table,$program) }
+    }
+    .Some(quote { $finish($result,$total) })
+}
+
+@derive(Copy)
+struct RestoreBytes { word: u64, bytes: [u8; 32], valid: bool }
+
+@inline(always)
+pub fn restore_start(word: u64) -> RestoreBytes {
+    RestoreBytes { word, bytes: [0; 32], valid: true }
+}
+
+// A zero-width group may begin at bit 64. Never shift in that case.
+@inline(always)
+pub fn restore_step(prior: RestoreBytes, first: u64, end: u64, shift: u64, mask: u64,
+    size: u64, radix: u64, base: u64, table: u64, program: str) -> RestoreBytes {
+    let out = prior
+    if first >= end || end > 32 || (mask != 0 && shift >= 64) ||
+        radix == 0 || radix > 95 || (table == 0 && base > 127-radix) ||
+        (table != 0 && (table > program.len() || radix > program.len()-table)) {
+        out.valid = false
+        return out
+    }
+    let code = if mask == 0 { 0u64 } else { (out.word >> shift) & mask }
+    out.valid = out.valid && code < size
+    for i in first..end {
+        let digit = code%radix
+        out.bytes[end-1-(i-first)] = if table == 0 { (base+digit).to_u8() } else { program.byte(table+digit) }
+        code /= radix
+    }
+    out
+}
+
+@inline(always)
+pub fn restore_finish(out: RestoreBytes, n: u64) -> str {
+    if !out.valid || n > 32 { return "" }
+    if (try std.text.from_utf8_slice(out.bytes[0..n])).ok() is .Some(value) { return value }
+    ""
+}

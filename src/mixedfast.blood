@@ -1,0 +1,82 @@
+namespace refine
+
+// Specialize validated, fixed-size plans. Keep the interpreter for choices,
+// variable groups, automata and long sequences to bound generated code.
+priv fn fast_mixed(mut b: std.meta.Builder, s: std.meta.Schema, program: str,
+    payload: std.meta.Expr, limit: u64) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    if program.len() == 0 || is_machine(program) { return .None }
+    let scan = Cursor {}
+    let groups = 0u64
+    while scan.at < program.len() {
+        let .Some(g) = advance(mut scan,program) else { return .None }
+        groups += 1
+        if g.variable || g.base == CHOICE || groups > limit { return .None }
+    }
+    let total = std.meta.u64_lit(mut b,scan.bytes)
+    let step = std.meta.declared_use(s,"refine.mixed_step")?
+    let opt = std.meta.declared_use(s,"std.Option")?
+    let wide = std.meta.u64_ty(mut b)
+    let result = optional(mut b,opt,wide,quote { true },quote { 0u64 })
+    let cursor = Cursor {}
+    while cursor.at < program.len() {
+        let pos = cursor.bytes
+        let offset = cursor.bits
+        let .Some(g) = advance(mut cursor,program) else { return .None }
+        let first = g.base.to_u64()
+        let lo = 0u64
+        let hi = 0u64
+        if g.table != 0 {
+            first = program.byte(g.table).to_u64()
+            // A contiguous range needs one subtraction. Otherwise the
+            // digit is the number of allowed bytes below the input byte.
+            if program.byte(g.table+g.radix-1).to_u64() != first+g.radix-1 {
+                first = 0
+                for i in 0..g.radix {
+                    let c = program.byte(g.table+i).to_u64()
+                    if c < 64 { lo |= 1u64 << c }
+                    else { hi |= 1u64 << (c-64) }
+                }
+            }
+        }
+        let start = std.meta.u64_lit(mut b,pos)
+        let count = std.meta.u64_lit(mut b,cursor.bytes-pos)
+        let shift = std.meta.u64_lit(mut b,offset)
+        let base = std.meta.u64_lit(mut b,first)
+        let radix = std.meta.u64_lit(mut b,g.radix)
+        let left = std.meta.u64_lit(mut b,lo)
+        let right = std.meta.u64_lit(mut b,hi)
+        result = quote { $step($payload,$result,$total,$start,$count,$shift,$base,$radix,$left,$right) }
+    }
+    .Some(result)
+}
+
+/// Generated-code helper for fixed literal and alphabet groups.
+/// The shift preserves independent group padding and low-group-first order.
+@inline(always)
+pub fn mixed_step(value: str, prior: Option<u64>, total: u64, start: u64, count: u64,
+    shift: u64, base: u64, radix: u64, lo: u64, hi: u64) -> Option<u64> {
+    let .Some(word) = prior else { return .None }
+    if value.len() != total || total > 128 || start >= total || count == 0 ||
+        count > total-start || radix == 0 || radix > 95 || shift > 64 { return .None }
+    let rank = 0u64
+    for i in start..(start+count) {
+        let c = value.byte(i).to_u64()
+        let digit = 0u64
+        if base != 0 {
+            if c < base { return .None }
+            digit = c-base
+        } else {
+            if c >= 128 { return .None }
+            let set = if c < 64 { lo } else { hi }
+            let bit = 1u64 << (c & 63)
+            if set & bit == 0 { return .None }
+            digit = (set & (bit-1)).popcount()
+            if c >= 64 { digit += lo.popcount() }
+        }
+        if digit >= radix || rank > (std.u64.MAX-digit)/radix { return .None }
+        rank = rank*radix + digit
+    }
+    if rank == 0 { return .Some(word) }
+    if shift == 64 || rank > (std.u64.MAX >> shift) { return .None }
+    .Some(word | (rank << shift))
+}

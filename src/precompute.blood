@@ -1,0 +1,64 @@
+namespace refine
+
+/// Owned checked results indexed by the original raw word. Interior holes
+/// keep their indices. Trailing invalid words do not need entries.
+pub struct DecodeTable<T> { priv entries: Vec<Option<T>> }
+
+/// Evaluate the checked decoder for every word of the supplied width.
+/// Use the same T's packed_bits() and from_raw() for a complete word layout.
+/// A narrower width omits codes. Declare the result const for compile-time work.
+/// The cap limits calls, not transitive storage or compiler evaluation steps.
+pub fn precompute<T: Clone>(width: u64, decode: |u64| -> Option<T>) -> DecodeTable<T> {
+    assert width <= 12
+    let count = 1u64 << width
+    let entries = Vec.with_capacity<Option<T>>(count)
+    let end = 0u64
+    for raw in 0..count {
+        let value = decode(raw)
+        if value is .Some(_) { end = raw+1 }
+        entries.push(move value)
+    }
+    entries.truncate(end)
+    DecodeTable<T> { entries: move entries }
+}
+
+/// Number of retained slots including any invalid words between valid ones.
+pub fn DecodeTable.len<T>(table: DecodeTable<T>) -> u64 { table.entries.len() }
+
+/// Return an owned copy, rejecting invalid slots and out-of-range words.
+pub fn DecodeTable.get<T: Clone>(table: DecodeTable<T>, raw: u64) -> Option<T> {
+    if raw >= table.entries.len() { return .None }
+    table.entries[raw].clone()
+}
+
+/// Couple width and checked decoding to a single Word implementation.
+/// Prefer this for PackedWord records. The same 12-bit limit applies.
+pub fn precompute_word<T: Word + Clone>() -> DecodeTable<T> {
+    precompute<T>(Word.width<T>()) { raw => Word.from_raw<T>(raw) }
+}
+
+/// Opt-in reverse index for small compiled patterns. Keys are complete
+/// spellings. Values retain the original codes even when the plan has gaps.
+pub struct PatternIndex { priv codes: std.Map<str,u64> }
+
+/// Build once and reuse. Refuse missing patterns and widths over 12 bits.
+/// This checks only the pattern, never additional field or record rules.
+pub fn precompute_pattern(compiled: Option<Pattern>) -> Option<PatternIndex> {
+    let .Some(p) = compiled else { return .None }
+    let .Some(width) = plan_width(p.program) else { return .None }
+    if width > 12 { return .None }
+    let codes = std.Map.new<str,u64>()
+    for raw in 0u64..(1u64 << width) {
+        if decode(raw,compiled) is .Some(s) {
+            let .Some(check) = encode(s,compiled) else { return .None }
+            if check != raw { return .None }
+            codes.insert_str_view(s,raw)
+        }
+    }
+    .Some(PatternIndex { codes: move codes })
+}
+
+/// Return the original rank only for an exact spelling in this pattern.
+pub fn PatternIndex.encode(index: PatternIndex, text: str) -> Option<u64> {
+    index.codes.get_cloned(text)
+}

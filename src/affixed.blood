@@ -1,0 +1,185 @@
+namespace refine
+
+// Infer the complete printed rule. Each group describes a single end.
+priv struct Affixes {
+    prefixes: Vec<str>,
+    suffixes: Vec<str>,
+    limit: u64,
+    exact: bool,
+    packed: bool,
+    length_bits: u64,
+    width: u64,
+}
+priv struct AffixGroup { prefix: bool, terms: Vec<str>, multiple: bool }
+
+priv fn affix_group(rule: str, mut i: u64) -> Option<AffixGroup> {
+    let terms: Vec<str> = []
+    let prefix = false
+    for term in 0u64..32 {
+        let start = token(rule,mut i,"std.text.starts_with")
+        if !start && !token(rule,mut i,"std.text.ends_with") { return .None }
+        if term == 0 { prefix = start }
+        if start != prefix { return .None }
+        if !token(rule,mut i,"(") || !token(rule,mut i,"self") || !token(rule,mut i,",") ||
+            !token(rule,mut i,"\"") { return .None }
+        let text = ""
+        while i < rule.len() && rule.byte(i) != 34 {
+            let c = rule.byte(i)
+            if c < 32 || c == 36 || c > 126 { return .None }
+            // Blood prints each literal backslash as two, even in raw strings.
+            // Do not infer other escapes from the printed rule.
+            if c == 92 {
+                i += 1
+                if i == rule.len() || rule.byte(i) != 92 { return .None }
+            }
+            text.push_byte(c & 127)
+            i += 1
+        }
+        if text.len() == 0 || !token(rule,mut i,"\"") || !token(rule,mut i,")") { return .None }
+        let novel = for choice in terms {
+            if choice == text { break false }
+        } else { true }
+        if novel { terms.push(move text) }
+        if !token(rule,mut i,"||") { return .Some(AffixGroup { prefix, terms: move terms, multiple: term != 0 }) }
+    }
+    .None
+}
+
+priv fn overlap(prefix: str, suffix: str) -> bool {
+    // The same bytes cannot be removed twice. Reject any potentially
+    // overlapping pair across ends. Same-end overlaps use longest match.
+    for k in 0..prefix.len() {
+        let n = prefix.len()-k
+        if n > suffix.len() { continue }
+        let same = for j in 0..n {
+            if prefix.byte(k+j) != suffix.byte(j) { break false }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+
+priv fn affixes(rule: str) -> Option<Affixes> {
+    let i = 0u64
+    let prefixes: Vec<str> = []
+    let suffixes: Vec<str> = []
+    let limit = 0u64
+    let exact = false
+    for group in 0u64..3 {
+        let parens = token(rule,mut i,"(")
+        let method = token(rule,mut i,"std.text.len")
+        if method && (!token(rule,mut i,"(") || !token(rule,mut i,"self") ||
+            !token(rule,mut i,")")) { return .None }
+        if method || token(rule,mut i,"self.len") {
+            if limit != 0 { return .None }
+            exact = token(rule,mut i,"==")
+            if !exact && !token(rule,mut i,"<=") { return .None }
+            let .Some(n) = decimal(rule,mut i) else { return .None }
+            if n == 0 { return .None }
+            limit = n
+            if parens && !token(rule,mut i,")") { return .None }
+            skip(rule,mut i)
+        } else {
+            let .Some(side) = affix_group(rule,mut i) else { return .None }
+            if parens && !token(rule,mut i,")") { return .None }
+            skip(rule,mut i)
+            // A || B && C cannot be treated as (A || B) && C.
+            if !parens && side.multiple && (group != 0 || i < rule.len()) { return .None }
+            if side.prefix {
+                if prefixes.len() != 0 { return .None }
+                prefixes = side.terms.clone()
+            } else {
+                if suffixes.len() != 0 { return .None }
+                suffixes = side.terms.clone()
+            }
+        }
+        if i == rule.len() {
+            if prefixes.len() == 0 && suffixes.len() == 0 { return .None }
+            if prefixes.len() == 0 { prefixes.push("") }
+            if suffixes.len() == 0 { suffixes.push("") }
+            let maximum = 0u64
+            let minimum = if exact { limit } else { 0u64 }
+            for p in prefixes {
+                for s in suffixes {
+                    if !exact && overlap(p,s) { return .None }
+                    if limit != 0 {
+                        if p.len() > limit || s.len() > limit-p.len() { return .None }
+                        let count = limit-p.len()-s.len()
+                        if count > maximum { maximum = count }
+                        if count < minimum { minimum = count }
+                    }
+                }
+            }
+            let selector = space(prefixes.len()*suffixes.len()-1).bits
+            let length_bits = if exact { 0u64 } else { space(maximum).bits }
+            // The longest slot should cost no more than the shortest
+            // middle plus its former four-byte offset, before word rounding.
+            let width = if maximum <= 8 { selector+length_bits+8*maximum } else { 65u64 }
+            let packed = limit != 0 && width <= 64 && maximum <= 8 && length_bits+8*(maximum-minimum) <= 32
+            return .Some(Affixes { prefixes: move prefixes, suffixes: move suffixes,
+                limit, exact, packed, length_bits, width })
+        }
+        if !token(rule,mut i,"&&") { return .None }
+    }
+    .None
+}
+
+priv fn affix_list(mut b: std.meta.Builder, values: Vec<str>) -> std.meta.Expr {
+    let items: Vec<std.meta.ListItem> = []
+    for text in values {
+        items.push(.Value { expr: std.meta.str_lit(mut b,text) })
+    }
+    std.meta.push_expr(mut b,std.meta.ExprNode.List { items: move items, clause: .None })
+}
+
+@deriver(refine.derive_affixed, outputs: ["fn {T}.pool","fn {T}.from_text"],
+    uses: [refine.AffixPool, refine.new_affix_choices, std.Option, refine.new_affix_pool, refine.sized_affix_pool])
+pub trait Affixed {}
+
+pub fn new_affix_pool(prefix: str, suffix: str) -> AffixPool { AffixPool.new(prefix,suffix) }
+
+@budget(max_steps: 2000000)
+pub fn derive_affixed(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let fields = s.fields()
+    if fields.len() != 1 || !(std.meta.def_info(s,s.target).shape is .Struct { linear: false, .. }) {
+        return .Refuse { field: "", reason: "Affixed requires a single refined string field" }
+    }
+    let f = fields[0]
+    let .Some(r) = f.refined else { return .Refuse { field: f.name.clone(), reason: "expected a refined string" } }
+    if !(std.meta.ty_node(s,r.base) is .Str) { return .Refuse { field: f.name.clone(), reason: "expected a refined string" } }
+    let .Named { def, .. } = std.meta.ty_node(s,f.ty) else {
+        return .Refuse { field: f.name.clone(), reason: "expected a named string type" }
+    }
+    let .Some(parts) = affixes(r.rule) else {
+        return .Refuse { field: f.name.clone(), reason: "use non-overlapping str.starts_with(self, literal) and/or str.ends_with(self, literal), or configure AffixPool.new directly" }
+    }
+    let b = std.meta.builder(s)
+    let name = std.meta.def_info(s,s.target).name.clone()
+    let pool = named(mut b,s.uses[0],[])
+    let small = parts.limit == 0 && parts.prefixes.len() == 1 && parts.suffixes.len() == 1
+    let make = if small { s.uses[3] } else { s.uses[1] }
+    let prefix = if small { std.meta.str_lit(mut b,parts.prefixes[0]) } else { affix_list(mut b,parts.prefixes) }
+    let suffix = if small { std.meta.str_lit(mut b,parts.suffixes[0]) } else { affix_list(mut b,parts.suffixes) }
+    let create = if parts.limit == 0 {
+        quote { $make($prefix,$suffix) }
+    } else {
+        let sized = s.uses[4]
+        let limit = std.meta.u64_lit(mut b,parts.limit)
+        let exact = if parts.exact { quote { true } } else { quote { false } }
+        let width = std.meta.u64_lit(mut b,if parts.packed { parts.width } else { 65u64 })
+        let length_bits = std.meta.u64_lit(mut b,if parts.packed { parts.length_bits } else { 0u64 })
+        quote { $sized($prefix,$suffix,$limit,$exact,$width,$length_bits) }
+    }
+    let opt = s.uses[2]
+    let row = named(mut b,s.target,[])
+    let text = std.meta.push_ty(mut b,std.meta.TyNode.Str)
+    let input = std.meta.param(mut b,0)
+    let valid = std.meta.holds(mut b,r,input)
+    let value = std.meta.refined_value(mut b,def,input)
+    let result = init(mut b,s.target,[std.meta.FieldInit { name: f.name.clone(), value }])
+    let checked = optional(mut b,opt,row,valid,result)
+    std.meta.items(b,[
+        method(name,"pool",[],pool,create),
+        method(name,"from_text",[param("value",text,.Move)],named(mut b,opt,[row]),checked)
+    ])
+}

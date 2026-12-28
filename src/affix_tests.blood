@@ -1,0 +1,53 @@
+namespace refine_tests
+
+test "source paths omit shared affixes and retain exact UTF-8 middle bytes" {
+    let paths = refine.AffixPool.new("src/",".blood")
+    assert paths.append("src/00042.blood")
+    assert paths.append("src/.blood")
+    assert paths.append("src/é/猫.blood")
+    assert paths.len() == 3 && paths.middle_bytes() == 11 && paths.payload_bytes() == 23
+    assert paths.get(0) is .Some(v) && v == "src/00042.blood"
+    assert paths.get(1) is .Some(v) && v == "src/.blood"
+    assert paths.get(2) is .Some(v) && v == "src/é/猫.blood"
+    assert paths.get(3) is .None && paths.get(std.u64.MAX) is .None
+}
+
+test "overlapping matches and missing affixes leave every row unchanged" {
+    let pool = refine.AffixPool.new("ab","bc")
+    assert pool.append("abbc")
+    assert !pool.append("abc")
+    assert !pool.append("")
+    assert !pool.append("abcX") && !pool.append("Xabc")
+    assert pool.len() == 1 && pool.middle_bytes() == 0 && pool.payload_bytes() == 4
+    assert pool.append("ab0bc")
+    assert pool.get(0) is .Some(v) && v == "abbc"
+    assert pool.get(1) is .Some(v) && v == "ab0bc"
+}
+
+test "clear retains multibyte constraints and resets row boundaries" {
+    let pool = refine.AffixPool.new("猫","é")
+    for i in 0u64..128 {
+        assert pool.append("猫000\0é") && pool.append("猫é")
+    }
+    assert pool.len() == 256 && pool.payload_bytes() == 1536
+    assert pool.get(254) is .Some(v) && v == "猫000\0é"
+    assert pool.get(255) is .Some(v) && v == "猫é"
+    pool.clear()
+    assert pool.len() == 0 && pool.payload_bytes() == 0 && pool.get(0) is .None
+    assert !pool.append("abc")
+    assert pool.append("猫新é")
+    assert pool.get(0) is .Some(v) && v == "猫新é"
+}
+
+test "either affix can be empty, including the entire value" {
+    let any = refine.AffixPool.new("","")
+    assert any.append("") && any.append("") && any.append("abc")
+    assert any.get(0) is .Some(v) && v == ""
+    assert any.get(1) is .Some(v) && v == ""
+    assert any.get(2) is .Some(v) && v == "abc"
+    let left = refine.AffixPool.new("x","")
+    let right = refine.AffixPool.new("","x")
+    assert left.append("x0") && right.append("0x")
+    assert left.get(0) is .Some(v) && v == "x0"
+    assert right.get(0) is .Some(v) && v == "0x"
+}

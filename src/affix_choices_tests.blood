@@ -1,0 +1,95 @@
+namespace affix_choices
+
+type Archive = str where str.ends_with(self,".gz") || str.ends_with(self,".tar.gz") || str.ends_with(self,".zip")
+type Alternate = str where str.ends_with(self,".zip") || str.ends_with(self,".tar.gz") || str.ends_with(self,".gz")
+@derive(refine.Affixed)
+struct Entry { file: Archive }
+@derive(refine.Affixed)
+struct Reverse { file: Alternate }
+
+test "longest suffix is independent of rule order and restores empty or Unicode names" {
+    let pool = Entry.pool()
+    let reverse = Reverse.pool()
+    assert pool.selector_bits() == 2 && pool.selector_bytes() == 0
+    let stems: Vec<str> = ["","🦊.","a\0b","雪","b.tar.gz","a.b"]
+    let endings: Vec<str> = [".gz",".tar.gz",".zip",".tar",".zipx",".GZ",""]
+    for a in stems {
+        for b in endings {
+            let word = a.concat(b)
+            let i = pool.len()
+            let bytes = pool.middle_bytes()
+            let valid = (word.ends_with(".gz") || word.ends_with(".zip"))
+            assert pool.append(word) == valid && reverse.append(word) == valid
+            assert pool.middle_bytes() == reverse.middle_bytes()
+            if valid {
+                let n = if word.ends_with(".tar.gz") { 7u64 } else if word.ends_with(".zip") { 4u64 } else { 3u64 }
+                assert pool.middle_bytes() == bytes+word.len()-n && pool.len() == i+1
+                assert pool.get(i) is .Some(x) && x == word
+                assert reverse.get(i) is .Some(y) && y == word
+            } else { assert pool.len() == i && pool.middle_bytes() == bytes }
+        }
+    }
+    assert pool.get(pool.len()) is .None && pool.get(std.u64.MAX) is .None
+}
+
+type Location = str where (str.starts_with(self,"a") || str.starts_with(self,"aa") || str.starts_with(self,"b")) && (str.ends_with(self,"c") || str.ends_with(self,"cc"))
+@derive(refine.Affixed)
+struct Both { path: Location }
+
+test "exhaustive ternary words of lengths zero through five agree with the source rule" {
+    let pool = Both.pool()
+    assert pool.selector_bits() == 3
+    let expected: Vec<str> = []
+    let alphabet: Vec<str> = ["a","b","c"]
+    let n = 1u64
+    let bytes = 0u64
+    let tested = 0u64
+    for width in 0u64..6 {
+        for rank in 0..n {
+            let x = rank
+            let text = ""
+            for j in 0..width {
+                text.push(alphabet[x%3])
+                x /= 3
+            }
+            tested += 1
+            let ok = (text.starts_with("a") || text.starts_with("b")) && text.ends_with("c")
+            assert pool.append(text) == ok
+            assert (Both.from_text(text.clone()) is .Some(_)) == ok
+            if ok {
+                bytes += width-2
+                if text.starts_with("aa") { bytes -= 1 }
+                if text.ends_with("cc") { bytes -= 1 }
+                expected.push(move text)
+            }
+            assert pool.len() == expected.len() && pool.middle_bytes() == bytes
+            assert pool.selector_bytes() == ((pool.len()*3+63)/64)*8
+            assert pool.payload_bytes() == bytes + 4*pool.len() + pool.selector_bytes()
+        }
+        n *= 3
+    }
+    assert tested == 364 && expected.len() == 80
+    for i in 0..pool.len() { assert pool.get(i) is .Some(y) && y == expected[i] }
+    pool.clear()
+    assert pool.len() == 0 && pool.payload_bytes() == 0 && pool.selector_bits() == 3
+    assert pool.append("aacc") && pool.get(0) is .Some(first) && first == "aacc"
+    assert pool.middle_bytes() == 0
+}
+
+type Protocol = str where str.starts_with(self,"a") || str.starts_with(self,"abc") || str.starts_with(self,"a")
+@derive(refine.Affixed)
+struct Header { name: Protocol }
+
+test "prefix choices deduplicate and leave rejected writes unchanged across word boundaries" {
+    let pool = Header.pool()
+    assert pool.selector_bits() == 1
+    for i in 0u64..65 {
+        assert !pool.append("ABC")
+        assert pool.append(if i % 2 == 0 { "abc!" } else { "a!" })
+    }
+    assert pool.middle_bytes() == 65 && pool.selector_bytes() == 16
+    for i in 0u64..65 {
+        let want = if i%2 == 0 { "abc!" } else { "a!" }
+        assert pool.get(i) is .Some(x) && x == want
+    }
+}

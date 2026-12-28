@@ -1,0 +1,73 @@
+namespace text_review
+
+type Digit = str where self.len() == 1 && self != "9"
+type Label = str where self.len() == 3
+type Lane = u8 where self <= 7
+
+@derive(refine.BitPacked)
+struct Mixed {
+    active: bool,
+    @refine.BitPacked(pattern: "[0-9]")
+    digit: Digit,
+    @refine.BitPacked(prefix: "é", bytes: 1)
+    label: Label,
+    lane: Lane,
+}
+
+test "unaligned text rejects unused codes, invalid UTF-8 and refined exclusions" {
+    assert Mixed.packed_bits() == 16
+    let high = 7u64 << 13
+    for c in 0u64..256 {
+        let bits = high | (c << 5) | 17
+        if Mixed.from_raw(bits) is .Some(x) {
+            assert c < 128 && x.active && x.digit == "8" && x.lane == 7
+            assert x.label == refine.read_text(c,"é",1) && x.pack().raw() == bits
+        } else { assert c >= 128 }
+    }
+    for d in 9u64..16 { assert Mixed.from_raw(high | (d << 1)) is .None }
+    assert Mixed.from_raw(1u64 << 16) is .None
+    let wrong = Mixed { active: true, digit: Digit("A"), label: Label("éZ"), lane: 0 }
+    assert wrong.try_pack() is .None
+    let good = Mixed { active: true, digit: Digit("1"), label: Label("éZ"), lane: 0 }
+    assert good.try_pack() is .Some(p) && p.unpack() is .Some(v) && v.label == "éZ"
+    assert !refine.fits_text("é","éZ",1)
+    assert !refine.fits_text("éZ","é",2)
+    assert refine.fits_text("12345678","",8)
+    assert !refine.fits_text("123456789","",9)
+}
+
+type Serial = str where self.len() == 19
+type Token = str where self.len() == 2
+
+@derive(refine.BitPacked)
+struct MaxSerial {
+    @refine.BitPacked(pattern: "[0-9]{19}")
+    serial: Serial,
+    @refine.BitPacked(pattern: "OK")
+    kind: Token,
+    @refine.BitPacked(prefix: "é", bytes: 0)
+    label: Token,
+}
+
+test "zero-width pattern and prefix after a 64-bit decimal group" {
+    assert MaxSerial.packed_bits() == 64
+    let top = 9999999999999999999u64
+    let .Some(x) = MaxSerial.from_raw(top) else { assert false; return }
+    assert x.serial == "9999999999999999999" && x.kind == "OK" && x.label == "é"
+    assert x.pack().raw() == top
+    assert MaxSerial.from_raw(top+1) is .None
+    assert MaxSerial.from_raw(std.u64.MAX) is .None
+    let wrong = MaxSerial { serial: Serial("0000000000000000000"), kind: Token("OK"), label: Token("NO") }
+    assert wrong.try_pack() is .None
+}
+
+test "malformed repetitions and truncated classes cannot leave a valid prefix" {
+    let bad: Vec<str> = ["ID[0-9]{2}{3}", "ID[A-Z]{+1}", "ID[0-9]{ 3}", "ID[0-9]{1}]", "ID[a-", "ID[8-0]", "ID[Z-A]", "ID[0-9]{19}[0-9]", "ID\0"]
+    for s in bad { assert refine.pattern_compile(s) is .None }
+}
+
+test "decimal pattern gaps can mark a 64-bit record" {
+    assert MaxSerial.niche() is .Some(p) && p.raw() == 10000000000000000000u64 && p.unpack() is .None
+    assert MaxSerial.niche_at(std.u64.MAX - 10000000000000000000u64) is .Some(q) && q.raw() == std.u64.MAX
+    assert !refine.fits_text("123456789","",9)
+}

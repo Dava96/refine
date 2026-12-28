@@ -1,0 +1,53 @@
+namespace refine
+
+@inline(always)
+priv fn matched_lanes(aligned: u64, target: u64, low: u64, high: u64) -> u64 {
+    let diff = aligned ^ target
+    // Adding the low-bit mask sets a lane's high bit iff any low bit
+    // differed. The high bit is initially clear, so no carry escapes.
+    let mismatch = ((diff & low) + low) | diff
+    (~mismatch & high).popcount()
+}
+
+/// Count raw codes without decoding. Out-of-width values never match.
+/// This compares stored bits and does not validate a schema.
+pub fn Dense.count_equal(rows: Dense, code: u64) -> u64 {
+    if !rows.fits(code) { return 0 }
+    let width = rows.width
+    if width == 0 { return rows.n }
+    if width > 32 || rows.n < 64 {
+        return rows.count() { x => x == code }
+    }
+
+    // Replicate the requested code across the complete lanes of one word.
+    let lanes = 64 / width
+    let bits = lanes * width
+    let ones = (std.u64.MAX >> (64-bits)) / rows.mask
+    let high = ones << (width-1)
+    let low = high - ones
+    let target = ones * code
+    let blocks = rows.n / lanes
+    let word = 0u64
+    let shift = 0u64
+    let total = 0u64
+    if bits == 64 {
+        for i in 0u64..blocks {
+            total += matched_lanes(rows.data[i],target,low,high)
+        }
+    } else {
+        for i in 0u64..blocks {
+            let aligned = rows.data[word] >> shift
+            let end = shift + bits
+            if end > 64 { aligned |= rows.data[word+1] << (64-shift) }
+            total += matched_lanes(aligned,target,low,high)
+            word += end >> 6
+            shift = end & 63
+        }
+    }
+    // Read only live codes. Zero padding is never counted as a zero code.
+    for i in (blocks*lanes)..rows.n {
+        let .Some(x) = rows.get(i) else { assert false; return 0 }
+        if x == code { total += 1 }
+    }
+    total
+}

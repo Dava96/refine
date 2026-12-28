@@ -1,0 +1,64 @@
+namespace restore_tests
+
+type Tag = str where self != "ZZ:9999"
+@derive(refine.BitPacked)
+struct Pair {
+    @refine.BitPacked(pattern: "[A-Z]{2}:[0-9]{4}")
+    tag: Tag,
+}
+
+test "mixed restore rejects interior holes and stricter business exclusions" {
+    assert Pair.from_raw(31) is .None
+    assert Pair.from_raw(31 << 5) is .None
+    assert Pair.from_raw(10000 << 10) is .None
+    assert Pair.from_raw(25 + (25<<5) + (9999<<10)) is .None
+    assert Pair.from_raw(25 + (25<<5) + (9998<<10)) is .Some(row) && row.tag == "ZZ:9998"
+}
+
+@derive(refine.PackedWord)
+struct Edge {
+    @refine.BitPacked(pattern: "[0-9a-f]{8}[0-9a-f]{8}")
+    tag: Tag,
+}
+
+test "both 32-bit groups and last output byte retain the original order" {
+    assert Edge.from_raw(0x89abcdef01234567) is .Some(v) && v.tag == "0123456789abcdef"
+    assert Edge.from_raw(std.u64.MAX) is .Some(v) && v.tag == "ffffffffffffffff"
+}
+
+@derive(refine.BitPacked)
+struct Tail {
+    @refine.BitPacked(pattern: "[0-9A-Za-z]{9}[0-9]{3}[Q]{2}~")
+    tag: Tag,
+}
+
+test "a 64-bit plan with a singleton and literal at bit 64 never shifts by 64" {
+    assert Tail.packed_bits() == 64
+    assert Tail.from_raw(0) is .Some(v) && v.tag == "000000000000QQ~"
+    assert Tail.from_raw(std.u64.MAX) is .None
+}
+
+@derive(refine.BitPacked)
+struct Wide32 {
+    @refine.BitPacked(pattern: "archive-key-[0-9]{19}!")
+    tag: Tag,
+}
+
+@derive(refine.BitPacked)
+struct Wide33 {
+    @refine.BitPacked(pattern: "archive-key-[0-9]{19}!!")
+    tag: Tag,
+}
+
+test "a 19-digit group and trailing literals cross the generated output limit" {
+    for raw in [0u64,1,9999999999999999999] {
+        let .Some(a) = Wide32.from_raw(raw) else { assert false; return }
+        let .Some(b) = Wide33.from_raw(raw) else { assert false; return }
+        let label: str = a.tag
+        assert label.len() == 32 && b.tag == label.concat("!")
+        assert a.pack().raw() == raw && b.pack().raw() == raw
+    }
+    assert Wide32.from_raw(0) is .Some(first) && first.tag == "archive-key-0000000000000000000!"
+    assert Wide32.from_raw(10000000000000000000) is .None
+    assert Wide33.from_raw(std.u64.MAX) is .None
+}

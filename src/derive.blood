@@ -1,0 +1,553 @@
+namespace refine
+
+fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: mode, attrs: [], refined: .None }
+}
+fn method(root: str, op: str, move args: Vec<std.meta.ParamSig>, result: std.meta.Ty, body: std.meta.Expr) -> std.meta.Item {
+    std.meta.Item.Fn { name: root.concat(".").concat(op), params: move args, return_type: result,
+        needs: [], overflow: .Default, body }
+}
+fn init(mut b: std.meta.Builder, def: std.meta.Def, move fields: Vec<std.meta.FieldInit>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: def, type_args: [], fields: move fields })
+}
+fn optional(mut b: std.meta.Builder, opt: std.meta.Def, ty: std.meta.Ty, ok: std.meta.Expr, value: std.meta.Expr) -> std.meta.Expr {
+    let yes = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [ty], variant: "Some",
+        fields: [std.meta.FieldInit { name: "value", value }] })
+    let no = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: opt, type_args: [ty], variant: "None", fields: [] })
+    quote { if $ok { $yes } else { $no } }
+}
+fn named(mut b: std.meta.Builder, def: std.meta.Def, move args: Vec<std.meta.Ty>) -> std.meta.Ty {
+    std.meta.push_ty(mut b,std.meta.TyNode.Named { def, args: move args })
+}
+
+pub struct Options { exact: bool = false, pattern: str = "", prefix: str = "", bytes: i64 = -1, niche: bool = false }
+
+fn encode_option(mut b: std.meta.Builder, opt: std.meta.Def, input: std.meta.Expr,
+    present: std.meta.Expr, missing: std.meta.Expr) -> std.meta.Expr {
+    let binding = std.meta.bind_pat(mut b,"payload")
+    let some = std.meta.push_pat(mut b,std.meta.PatNode.Variant { ty: opt, variant: "Some",
+        fields: [std.meta.PatField { name: "value", pat: binding }] })
+    let none = std.meta.wild_pat(mut b)
+    let yes = std.meta.arm(mut b,some,present)
+    let no = std.meta.arm(mut b,none,missing)
+    std.meta.match_expr(mut b,input,[yes,no])
+}
+
+/// Generate T.Packed and checked conversion methods for a word or an exact byte array.
+/// Use try_pack when a text field has a stricter storage constraint.
+@deriver(refine.derive_packed, attrs: refine.Options, outputs: [
+    "struct {T}.Packed", "const {T}_REFINE_PATTERNS", "fn {T}.pack", "fn {T}.try_pack", "fn {T}.Packed.unpack",
+    "fn {T}.packed_bits", "fn {T}.spare_bits", "fn {T}.niche", "fn {T}.niche_at",
+    "fn {T}.Packed.raw", "fn {T}.from_raw", "struct {T}.Domains", "fn {T}.domains",
+    "struct {T}.Projection", "fn {T}.project_trusted", "fn {T}.Packed.project_trusted", "fn {T}.count_trusted"
+], uses: [std.Option, refine.hit, refine.put_bits, refine.get_bits, refine.require_code, refine.decimal_rank, refine.rank_hex, refine.rank_ascii_case, refine.unrank_hex, refine.unrank_ascii_case, refine.mixed_step, refine.rank_bounded, refine.read_bounded, refine.restore_start, refine.restore_step, refine.restore_finish, refine.read_groups, refine.plan_try_encode, refine.plan_decode, refine.Pattern, refine.pattern_from_plan, refine.encode, refine.decode_text, refine.Domain, refine.fits_text, refine.text_bits, refine.read_text, refine.fixed_bits, refine.read_fixed, refine.fits_fixed, refine.w8, refine.w16, refine.w32, refine.n8, refine.n16, refine.n32,
+    refine.wi8, refine.wi16, refine.wi32, refine.wi64, refine.ni8, refine.ni16, refine.ni32, refine.ni64])
+pub trait BitPacked {}
+
+pub fn w8(x: u8) -> u64 { x.to_u64() }
+pub fn w16(x: u16) -> u64 { x.to_u64() }
+pub fn w32(x: u32) -> u64 { x.to_u64() }
+pub fn n8(x: u64) -> u8 { x.to_u8() }
+pub fn n16(x: u64) -> u16 { x.to_u16() }
+pub fn n32(x: u64) -> u32 { x.to_u32() }
+
+fn convert(mut b: std.meta.Builder, s: std.meta.Schema, kind: std.meta.Scalar, widen: bool, x: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    if kind is .U64 { return x }
+    let prefix = if widen { "refine.w" } else { "refine.n" }
+    let suffix = match kind {
+        .U8 => "8", .U16 => "16", .U32 => "32",
+        .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+        _ => fail std.meta.Refused { field: "", reason: "unsupported integer type" }
+    }
+    let cast = std.meta.declared_use(s,prefix.concat(suffix))?
+    quote { $cast($x) }
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_packed(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { generate(s,false)? } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    }
+}
+
+fn generate(s: std.meta.Schema, as_word: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let fields = s.fields()
+    if !(std.meta.def_info(s,s.target).shape is .Struct { linear: false, .. }) || fields.len() == 0 {
+        fail std.meta.Refused { field: "", reason: "expected a nonempty ordinary struct" }
+    }
+    let name = std.meta.def_info(s,s.target).name.clone()
+    let root = name.concat(".Packed")
+    let b = std.meta.builder(s)
+    let packed = std.meta.push_ty(mut b,std.meta.TyNode.Emitted { item: 0u64 })
+    let row = named(mut b,s.target,[])
+    let opt = std.meta.declared_use(s,"std.Option")?
+    let wide = std.meta.u64_ty(mut b)
+    let obj = std.meta.param(mut b,0)
+    let raw = std.meta.local(mut b,"raw")
+    let attrs = std.meta.def_attrs(s,s.target)
+    for attr in attrs {
+        if attr.key != "exact" { fail std.meta.Refused { field: "", reason: "only exact belongs on the record" } }
+    }
+    let exact = std.meta.attr_bool(attrs,"exact")?
+    let out = Writer { exact, put: std.meta.declared_use(s,"refine.put_bits")?,
+        get: std.meta.declared_use(s,"refine.get_bits")?, word: quote { 0u64 },
+        buffer: std.meta.local(mut b,"buffer"), writes: [] }
+    if as_word && exact {
+        fail std.meta.Refused { field: "", reason: "PackedWord needs a word layout. Use BitPacked for exact byte arrays." }
+    }
+    let total = true
+    let accepts = quote { true }
+    let valid = quote { true }
+    let decoded: Vec<std.meta.FieldInit> = []
+    // Reuse the exact decoding expressions for scalar queries. No string
+    // reconstruction, refinement constructors or validation in this path.
+    let projected: Vec<std.meta.FieldInit> = []
+    let columns: Vec<std.meta.StructField> = []
+    let domain = std.meta.declared_use(s,"refine.Domain")?
+    let domain_ty = named(mut b,domain,[])
+    let properties: Vec<std.meta.StructField> = []
+    let metadata: Vec<std.meta.FieldInit> = []
+    let plan = Layout { exact }
+    let texts: Vec<std.meta.Expr> = []
+    let ranks: Vec<std.meta.Expr> = []
+    let machines: Vec<std.meta.ListItem> = []
+    let formats: Vec<PackingFormat> = []
+    // Allow longer formats for the one- and two-field records measured
+    // by the expansion probes. Keep the previous budget on larger records.
+    let expansion_limit = if fields.len() <= 2 { 32u64 } else { 16u64 }
+    for f in fields {
+        if std.meta.has_attr(f.attrs,"exact")? {
+            fail std.meta.Refused { field: f.name.clone(), reason: "exact belongs on the record" }
+        }
+        let ty = f.ty
+        let refinement = f.refined.clone()
+        let maybe = false
+        if std.meta.ty_node(s,ty) is .Named { def: container, args }
+            && std.meta.def_info(s,container).path == "std.Option" && args.len() == 1 {
+            maybe = true
+            ty = args[0]
+            if std.meta.ty_node(s,ty) is .Named { def: inner, .. }
+                && std.meta.def_info(s,inner).shape is .Refined { refined } {
+                refinement = .Some(refined.clone())
+            }
+        }
+        if std.meta.ty_node(s,ty) is .Param { .. } {
+            fail std.meta.Refused { field: f.name.clone(), reason: "packing requires a concrete field type at derive time" }
+        }
+        let niche = std.meta.attr_bool(f.attrs,"niche")?
+        if niche && !maybe {
+            fail std.meta.Refused { field: f.name.clone(), reason: "niche requires Option of a supported refined type or unit enum" }
+        }
+        let pattern = std.meta.has_attr(f.attrs,"pattern")?
+        let fixed = std.meta.has_attr(f.attrs,"prefix")? || std.meta.has_attr(f.attrs,"bytes")?
+        // Only inferred formats are known to fit every already-refined input.
+        if pattern || fixed { total = false }
+        if pattern && fixed {
+            fail std.meta.Refused { field: f.name.clone(), reason: "choose pattern or fixed bytes with an optional prefix" }
+        }
+        if fixed || pattern {
+            if !(refinement is .Some(info) && std.meta.ty_node(s,info.base) is .Str) {
+                fail std.meta.Refused { field: f.name.clone(), reason: "text storage requires a refined string" }
+            }
+        }
+        if std.meta.ty_node(s,f.ty) is .Bool {
+            let offset = place(mut plan,f.name,1,0,0)?
+            let info = describe(mut b,domain,0,1,1,offset,1,"bool",0,false)
+            properties.push(std.meta.StructField { name: f.name.clone(), ty: domain_ty })
+            metadata.push(std.meta.FieldInit { name: f.name.clone(), value: info })
+            let flag = extract_code(mut b,out,raw,offset,1)
+            let input = std.meta.field_expr(mut b,obj,f.name)
+            append_code(mut b,mut out,offset,1,quote { if $input { 1u64 } else { 0u64 } })
+            let value = quote { $flag != 0u64 }
+            columns.push(std.meta.StructField { name: f.name.clone(), ty: f.ty })
+            projected.push(std.meta.FieldInit { name: f.name.clone(), value })
+            decoded.push(std.meta.FieldInit { name: f.name.clone(), value })
+            continue
+        }
+        if std.meta.ty_node(s,ty) is .Named { def: tag, args: type_args }
+            && std.meta.def_info(s,tag).shape is .Enum { variants, linear } {
+            if linear || type_args.len() != 0 || variants.len() == 0 {
+                fail std.meta.Refused { field: f.name.clone(), reason: "expected a nonempty, non-generic unit enum" }
+            }
+            for variant in variants {
+                if variant.fields.len() != 0 || variant.private {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "enum variants must be public and have no payload" }
+                }
+            }
+            let span = variants.len() - 1
+            let last = if maybe { absence_code(f.name,span,niche)? } else { span }
+            let placement = place_range(mut plan,f.name,last)?
+            let info = describe(mut b,domain,0,span,span,placement.offset,plan.width - placement.offset,"enum",0,maybe)
+            properties.push(std.meta.StructField { name: f.name.clone(), ty: domain_ty })
+            metadata.push(std.meta.FieldInit { name: f.name.clone(), value: info })
+            let input = std.meta.field_expr(mut b,obj,f.name)
+            let payload = if maybe { std.meta.local(mut b,"payload") } else { input }
+            let ordinal = variant_code(mut b,tag,variants,payload)
+            let code = quote { 0u64 }
+            let present = quote { true }
+            if placement.mask != 0 {
+                let n = plan.width - placement.offset
+                let limit = std.meta.u64_lit(mut b,span)
+                code = extract_code(mut b,out,raw,placement.offset,n)
+                if maybe {
+                    let missing = std.meta.u64_lit(mut b,last)
+                    ordinal = encode_option(mut b,opt,input,ordinal,missing)
+                    present = quote { $code != $missing }
+                }
+                append_code(mut b,mut out,placement.offset,n,ordinal)
+                valid = quote { $valid && (!$present || $code <= $limit) }
+            }
+            let result = variant_value(mut b,tag,variants,code)
+            if maybe { result = optional(mut b,opt,ty,present,result) }
+            columns.push(std.meta.StructField { name: f.name.clone(), ty: f.ty })
+            projected.push(std.meta.FieldInit { name: f.name.clone(), value: result })
+            decoded.push(std.meta.FieldInit { name: f.name.clone(), value: result })
+            continue
+        }
+        let .Some(r) = refinement else {
+            fail std.meta.Refused { field: f.name.clone(), reason: "expected a named integer refinement, bool, unit enum or annotated string" }
+        }
+        let .Named { def, .. } = std.meta.ty_node(s,ty) else {
+            fail std.meta.Refused { field: f.name.clone(), reason: "expected a named type" }
+        }
+        if std.meta.ty_node(s,r.base) is .Str {
+            let excluded = exclusion(r.rule)
+            let infer_rule = if excluded is .Some(e) { e.base.clone() } else { r.rule.clone() }
+            if maybe && fixed { fail std.meta.Refused { field: f.name.clone(), reason: "optional strings need inferred length or a pattern" } }
+            if !fixed && !pattern && fixed_layout(infer_rule) is .Some(layout) {
+                let bytes = layout.bytes
+                let reserved: Option<u64> = .None
+                if maybe && excluded is .Some(e) && fits_fixed(e.rejected,layout.template) {
+                    reserved = .Some(fixed_bits(e.rejected,layout.template))
+                }
+                // The first variable byte starts a UTF-8 run. F5 can never
+                // begin a scalar. Only an explicit niche may use that gap.
+                let gap: Option<u64> = if bytes == 0 { .None } else { .Some(245) }
+                let slot = if maybe { text_slot(mut plan,f.name,bytes*8,true,niche,reserved,gap)? } else {
+                    TextSlot { offset: place_text(mut plan,f.name,bytes)?, width: bytes*8, missing: 0, payload: bytes*8 }
+                }
+                let offset = slot.offset
+                let d = fixed_domain(layout.template,offset)
+                let info = if maybe { text_metadata(mut b,domain,d,slot,reserved is .Some(_))? } else { emit_domain(mut b,domain,d) }
+                properties.push(std.meta.StructField { name: f.name.clone(), ty: domain_ty })
+                metadata.push(std.meta.FieldInit { name: f.name.clone(), value: info })
+                let template = std.meta.str_lit(mut b,layout.template)
+                let put = std.meta.declared_use(s,"refine.fixed_bits")?
+                let get = std.meta.declared_use(s,"refine.read_fixed")?
+                let part = extract_code(mut b,out,raw,offset,bytes * 8)
+                let input = std.meta.field_expr(mut b,obj,f.name)
+                let payload = if maybe { std.meta.local(mut b,"payload") } else { input }
+                let packed_text = quote { $put($payload,$template) }
+                let missing = std.meta.u64_lit(mut b,slot.missing)
+                if maybe { packed_text = encode_option(mut b,opt,input,packed_text,missing) }
+                append_code(mut b,mut out,offset,slot.width,packed_text)
+                let local = std.meta.local(mut b,std.meta.numbered("text",texts.len()))
+                texts.push(quote { $get($part,$template) })
+                // A complete fixed layout enforces every literal and byte position.
+                // Invalid UTF-8 decodes to "". A zero-length template has no holes.
+                let holds = quote { true }
+                if excluded is .Some(_) {
+                    holds = std.meta.holds(mut b,r,local)
+                } else if layout.template.len() != 0 {
+                    let empty = std.meta.str_lit(mut b,"")
+                    holds = quote { $local != $empty }
+                }
+                let result = std.meta.refined_value(mut b,def,local)
+                if maybe {
+                    let full = extract_code(mut b,out,raw,offset,slot.width)
+                    let present = quote { $full != $missing }
+                    valid = quote { $valid && (!$present || ($full == $part && $holds)) }
+                    result = optional(mut b,opt,ty,present,result)
+                } else { valid = quote { $valid && $holds } }
+                decoded.push(std.meta.FieldInit { name: f.name.clone(), value: result })
+                continue
+            }
+            if pattern || !fixed {
+                let source = ""
+                let literal_only = false
+                let inferred_alpha = false
+                if pattern { source = std.meta.attr_str(f.attrs,"pattern","")? }
+                else if literal_pattern(infer_rule) is .Some(inferred) {
+                    literal_only = true
+                    source = inferred.clone()
+                } else if alphabet_pattern(infer_rule) is .Some(inferred) {
+                    inferred_alpha = true
+                    source = inferred.clone()
+                } else {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "expected literal string equalities, a supported fixed length or alphabet, or explicit pattern or bytes storage" }
+                }
+                let .Some(format) = packing_format(mut b,s,mut formats,mut machines,source)? else {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "unsupported bounded pattern or pattern exceeds 64 bits" }
+                }
+                let program = format.program
+                let .Some(size) = plan_width(program) else {
+                    fail std.meta.Refused { field: f.name.clone(), reason: "invalid pattern width" }
+                }
+                let gaps = pattern_space(program)
+                let unused: Option<u64> = .None
+                if gaps.1 != 0 { unused = .Some(gaps.0 << gaps.2) }
+                let reserved: Option<u64> = .None
+                if maybe && excluded is .Some(e) { reserved = plan_try_encode(e.rejected,program) }
+                let slot = text_slot(mut plan,f.name,size,maybe,niche,reserved,unused)?
+                let offset = slot.offset
+                let d = compiled_domain(program,offset,size)
+                let info = if maybe { text_metadata(mut b,domain,d,slot,reserved is .Some(_))? } else { emit_domain(mut b,domain,d) }
+                properties.push(std.meta.StructField { name: f.name.clone(), ty: domain_ty })
+                metadata.push(std.meta.FieldInit { name: f.name.clone(), value: info })
+                if !maybe && gaps.1 > plan.slots {
+                    plan.niche = gaps.0
+                    plan.slots = gaps.1
+                    plan.stride = offset + gaps.2
+                }
+                let part = extract_code(mut b,out,raw,offset,size)
+                let literal = format.value
+                let input = std.meta.field_expr(mut b,obj,f.name)
+                let payload = if maybe { std.meta.local(mut b,"payload") } else { input }
+                let rank = std.meta.local(mut b,std.meta.numbered("rank",ranks.len()))
+                let local = std.meta.local(mut b,std.meta.numbered("text",texts.len()))
+                let encoded = quote { 0u64 }
+                if is_machine(program) {
+                    let compiled = format.value
+                    let put = std.meta.declared_use(s,"refine.encode")?
+                    let get = std.meta.declared_use(s,"refine.decode_text")?
+                    encoded = quote { $put($payload,$compiled) }
+                    texts.push(quote { $get($part,$compiled) })
+                } else {
+                    let put = std.meta.declared_use(s,"refine.plan_try_encode")?
+                    let get = std.meta.declared_use(s,"refine.plan_decode")?
+                    if decimal_group(program) is .Some(at) {
+                        let fast = std.meta.declared_use(s,"refine.decimal_rank")?
+                        let position = std.meta.u64_lit(mut b,at)
+                        encoded = quote { $fast($payload,$literal,$position) }
+                    } else if inferred_alpha && fast_alphabet(mut b,s,infer_rule,payload)? is .Some(fast) {
+                        encoded = fast
+                    } else if pattern && bounded_expr(mut b,s,program,payload,false)? is .Some(fast) {
+                        encoded = fast
+                    } else if pattern && fast_mixed(mut b,s,program,payload,expansion_limit)? is .Some(fast) {
+                        encoded = fast
+                    } else {
+                        encoded = quote { $put($payload,$literal) }
+                    }
+                    if inferred_alpha && read_alphabet(mut b,s,infer_rule,part)? is .Some(reader) {
+                        texts.push(reader)
+                    } else if pattern && restore_mixed(mut b,s,program,part,expansion_limit)? is .Some(special) {
+                        texts.push(special)
+                    } else if pattern && bounded_expr(mut b,s,program,part,true)? is .Some(reader) {
+                        texts.push(reader)
+                    } else if pattern && read_widths(program) is .Some(widths) {
+                        let read = std.meta.declared_use(s,"refine.read_groups")?
+                        let spec = std.meta.str_lit(mut b,widths)
+                        texts.push(quote { $read($part,$literal,$spec) })
+                    } else {
+                        texts.push(quote { $get($part,$literal) })
+                    }
+                }
+                let missing = std.meta.u64_lit(mut b,slot.missing)
+                if maybe {
+                    let none_rank = optional(mut b,opt,wide,quote { true },missing)
+                    encoded = encode_option(mut b,opt,input,encoded,none_rank)
+                }
+                ranks.push(encoded)
+                append_code(mut b,mut out,offset,slot.width,rank)
+                // The codec rejects empty languages and uses empty text for a bad code.
+                let empty_text = std.meta.str_lit(mut b,"")
+                let ok = quote { $local != $empty_text }
+                // Only a complete inferred rule can discharge the extra guard.
+                // Preserve explicit format checks and any independent exclusion.
+                // refined_value still invokes the checked Blood constructor.
+                if !(literal_only || inferred_alpha) || infer_rule != r.rule {
+                    let holds = std.meta.holds(mut b,r,local)
+                    ok = quote { $ok && $holds }
+                }
+                let result = std.meta.refined_value(mut b,def,local)
+                if maybe {
+                    let full = extract_code(mut b,out,raw,offset,slot.width)
+                    let present = quote { $full != $missing }
+                    ok = quote { !$present || ($full == $part && $ok) }
+                    result = optional(mut b,opt,ty,present,result)
+                }
+                valid = quote { $valid && $ok }
+                decoded.push(std.meta.FieldInit { name: f.name.clone(), value: result })
+                continue
+            }
+            let literal = std.meta.attr_str(f.attrs,"prefix","")?
+            let size = std.meta.attr_int(f.attrs,"bytes",-1)?
+            if size < 0 || size > 8 {
+                fail std.meta.Refused { field: f.name.clone(), reason: "specify @refine.BitPacked(bytes: N) with 0..8 variable bytes after the optional prefix" }
+            }
+            let bytes = size.to_u64()
+            let offset = place_text(mut plan,f.name,bytes)?
+            let info = describe_bytes(mut b,domain,offset,bytes)
+            properties.push(std.meta.StructField { name: f.name.clone(), ty: domain_ty })
+            metadata.push(std.meta.FieldInit { name: f.name.clone(), value: info })
+            let prefix = std.meta.str_lit(mut b,literal)
+            let put = std.meta.declared_use(s,"refine.text_bits")?
+            let get = std.meta.declared_use(s,"refine.read_text")?
+            let fits = std.meta.declared_use(s,"refine.fits_text")?
+            let n = std.meta.u64_lit(mut b,bytes)
+            let part = extract_code(mut b,out,raw,offset,bytes * 8)
+            let input = std.meta.field_expr(mut b,obj,f.name)
+            accepts = quote { $accepts && $fits($input,$prefix,$n) }
+            append_code(mut b,mut out,offset,bytes * 8,quote { $put($input,$prefix,$n) })
+            let value = quote { $get($part,$prefix,$n) }
+            let local = std.meta.local(mut b,std.meta.numbered("text",texts.len()))
+            texts.push(value)
+            let holds = std.meta.holds(mut b,r,local)
+            valid = quote { $valid && $fits($local,$prefix,$n) && $holds }
+            decoded.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.refined_value(mut b,def,local) })
+            continue
+        }
+        let .Scalar { kind } = std.meta.ty_node(s,r.base) else {
+            fail std.meta.Refused { field: f.name.clone(), reason: "expected an integer" }
+        }
+        let bias = signed_bias(kind)
+        let max = match kind {
+            .U8 | .I8 => 255u64, .U16 | .I16 => 65535u64, .U32 | .I32 => 4294967295u64, .U64 | .I64 => std.u64.MAX,
+            _ => fail std.meta.Refused { field: f.name.clone(), reason: "expected an 8, 16, 32 or 64-bit integer" }
+        }
+        let .Some(range) = analyze_integer(r.rule,max,bias) else {
+            fail std.meta.Refused { field: f.name.clone(), reason: "unsupported integer rule, use decimal bounds, equality choices, one exclusion or an unsigned modulo comparison. Got ".concat(r.rule) }
+        }
+        let span = range.last
+        // Count the missing code as occupied before reserving record niches.
+        let last = if maybe { absence_code(f.name,span,niche)? } else { span }
+        let placement = place_range(mut plan,f.name,last)?
+        let info = describe(mut b,domain,range.low,range.high,span,placement.offset,plan.width - placement.offset,strategy(range),bias,maybe)
+        properties.push(std.meta.StructField { name: f.name.clone(), ty: domain_ty })
+        metadata.push(std.meta.FieldInit { name: f.name.clone(), value: info })
+        let low = std.meta.u64_lit(mut b,range.low)
+        let value = low
+        let present = quote { true }
+        let in_range = quote { true }
+        if placement.mask != 0 {
+            let n = plan.width - placement.offset
+            let limit = std.meta.u64_lit(mut b,span)
+            let input = std.meta.field_expr(mut b,obj,f.name)
+            let payload = if maybe { std.meta.local(mut b,"payload") } else { input }
+            let x = convert(mut b,s,kind,true,payload)?
+            let packed_value = ordinal_of(mut b,range,x)
+            let code = extract_code(mut b,out,raw,placement.offset,n)
+            if maybe {
+                let missing = std.meta.u64_lit(mut b,last)
+                packed_value = encode_option(mut b,opt,input,packed_value,missing)
+                present = quote { $code != $missing }
+            }
+            append_code(mut b,mut out,placement.offset,n,packed_value)
+            in_range = quote { $code <= $limit }
+            value = value_of(mut b,range,code)
+        }
+        let base = convert(mut b,s,kind,false,value)?
+        let scalar = if maybe { named(mut b,opt,[r.base]) } else { r.base }
+        let field_value = if maybe { optional(mut b,opt,r.base,present,base) } else { base }
+        columns.push(std.meta.StructField { name: f.name.clone(), ty: scalar })
+        projected.push(std.meta.FieldInit { name: f.name.clone(), value: field_value })
+        let holds = std.meta.holds(mut b,r,base)
+        valid = quote { $valid && (!$present || ($in_range && $holds)) }
+        let result = std.meta.refined_value(mut b,def,base)
+        if maybe { result = optional(mut b,opt,ty,present,result) }
+        decoded.push(std.meta.FieldInit { name: f.name.clone(), value: result })
+    }
+    let capacity = finish_layout(mut plan)
+    let width = plan.width
+    let storage: std.meta.Scalar = if capacity == 8 { .U8 } else if capacity == 16 { .U16 } else if capacity == 32 { .U32 } else { .U64 }
+    let count = std.meta.u64_lit(mut b,width)
+    if exact && width < capacity {
+        let padding = extract_code(mut b,out,raw,width,capacity - width)
+        valid = quote { $padding == 0u64 && $valid }
+    } else if !exact && width < 64 {
+        valid = quote { ($raw >> $count) == 0u64 && $valid }
+    }
+    let word = std.meta.push_ty(mut b,std.meta.TyNode.Scalar { kind: storage })
+    if exact {
+        let elem = std.meta.push_ty(mut b,std.meta.TyNode.Scalar { kind: .U8 })
+        word = std.meta.push_ty(mut b,std.meta.TyNode.Array { elem, len: (capacity / 8).to_u32() })
+    }
+    let raw_ty = if exact { word } else { wide }
+    let bits = if exact { build_bytes(mut b,out,word,capacity) } else { convert(mut b,s,storage,false,out.word)? }
+    let pack = init(mut b,std.meta.emitted_def(0),[std.meta.FieldInit { name: "bits", value: bits }])
+    let source = std.meta.field_expr(mut b,obj,"bits")
+    let read = if exact { source } else { convert(mut b,s,storage,true,source)? }
+    let restored = init(mut b,s.target,move decoded)
+    let checked = optional(mut b,opt,row,valid,restored)
+    let string_ty = std.meta.push_ty(mut b,std.meta.TyNode.Str)
+    for i in 0..texts.len() {
+        checked = std.meta.let_expr(mut b,std.meta.numbered("text",i),string_ty,texts[i],checked)
+    }
+    let unpack = std.meta.let_expr(mut b,"raw",raw_ty,read,checked)
+    let sentinel = std.meta.u64_lit(mut b,plan.niche)
+    let step = std.meta.u64_lit(mut b,plan.stride)
+    let marker_width = space(plan.niche + (if plan.slots == 0 { 0u64 } else { plan.slots - 1 })).bits
+    let code = if exact {
+        out.writes.clear()
+        append_code(mut b,mut out,plan.stride,marker_width,sentinel)
+        build_bytes(mut b,out,word,capacity)
+    } else { convert(mut b,s,storage,false,quote { $sentinel << $step })? }
+    let empty = init(mut b,std.meta.emitted_def(0),[std.meta.FieldInit { name: "bits", value: code }])
+    let index = std.meta.param(mut b,0)
+    let limit = std.meta.u64_lit(mut b,plan.slots)
+    let spare = std.meta.u64_lit(mut b,capacity - width)
+    let indexed = quote { $sentinel + $index }
+    let marker = if exact {
+        out.writes.clear()
+        append_code(mut b,mut out,plan.stride,marker_width,indexed)
+        build_bytes(mut b,out,word,capacity)
+    } else { convert(mut b,s,storage,false,quote { $indexed << $step })? }
+    let state = init(mut b,std.meta.emitted_def(0),[std.meta.FieldInit { name: "bits", value: marker }])
+    let at = optional(mut b,opt,packed,quote { $index < $limit },state)
+    let available = std.meta.bool_lit(mut b,plan.niche != 0)
+    let missing = optional(mut b,opt,packed,available,empty)
+    let attempt = optional(mut b,opt,packed,accepts,pack)
+    // Both entry points rank once per field. A failed try_pack returns None
+    // before constructing the word, even for zero-bit fields.
+    for i in 0..ranks.len() {
+        let label = std.meta.numbered("rank",i)
+        let require = std.meta.declared_use(s,"refine.require_code")?
+        let value = ranks[i]
+        pack = std.meta.let_expr(mut b,label,wide,quote { $require($value) },pack)
+        let binding = std.meta.bind_pat(mut b,label)
+        let some = std.meta.push_pat(mut b,std.meta.PatNode.Variant { ty: opt, variant: "Some",
+            fields: [std.meta.PatField { name: "value", pat: binding }] })
+        let yes = std.meta.arm(mut b,some,attempt)
+        let none = std.meta.push_expr(mut b,std.meta.ExprNode.EnumInit { ty: opt, type_args: [packed],
+            variant: "None", fields: [] })
+        let wildcard = std.meta.wild_pat(mut b)
+        let no = std.meta.arm(mut b,wildcard,none)
+        attempt = std.meta.match_expr(mut b,value,[yes,no])
+    }
+    let from_raw = std.meta.let_expr(mut b,"raw",raw_ty,obj,checked)
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct { name: root.clone(), inherit_copy: true, fields: [std.meta.StructField { name: "bits", ty: word }] },
+    ]
+    let pattern_type = named(mut b,std.meta.declared_use(s,"refine.Pattern")?,[])
+    let elem = named(mut b,opt,[pattern_type])
+    let ty = std.meta.push_ty(mut b,std.meta.TyNode.Array { elem, len: machines.len().to_u32() })
+    let value = std.meta.push_expr(mut b,std.meta.ExprNode.List { items: move machines, clause: .None })
+    items.push(std.meta.Item.Const { name: name.concat("_REFINE_PATTERNS"),ty,value })
+    items.push(method(name,"pack",[param("value",row,.Read)],packed,pack))
+    items.push(method(name,"try_pack",[param("value",row,.Read)],named(mut b,opt,[packed]),attempt))
+    items.push(method(root,"unpack",[param("value",packed,.Read)],named(mut b,opt,[row]),unpack))
+    items.push(method(name,"packed_bits",[],wide,count))
+    items.push(method(name,"spare_bits",[],wide,spare))
+    items.push(method(name,"niche_at",[param("index",wide,.Read)],named(mut b,opt,[packed]),at))
+    items.push(method(name,"niche",[],named(mut b,opt,[packed]),missing))
+    items.push(method(root,"raw",[param("value",packed,.Read)],raw_ty,read))
+    items.push(method(name,"from_raw",[param("bits",raw_ty,.Read)],named(mut b,opt,[row]),from_raw))
+    let id = items.len()
+    let domains = std.meta.push_ty(mut b,std.meta.TyNode.Emitted { item: id })
+    items.push(std.meta.Item.Struct { name: name.concat(".Domains"), fields: move properties })
+    let report = init(mut b,std.meta.emitted_def(id),move metadata)
+    items.push(method(name,"domains",[],domains,report))
+    let projection_id = items.len()
+    let projection = std.meta.push_ty(mut b,std.meta.TyNode.Emitted { item: projection_id })
+    items.push(std.meta.Item.Struct { name: name.concat(".Projection"), fields: move columns })
+    let scalar_row = init(mut b,std.meta.emitted_def(projection_id),move projected)
+    let raw_view = std.meta.let_expr(mut b,"raw",raw_ty,obj,scalar_row)
+    let packed_view = std.meta.let_expr(mut b,"raw",raw_ty,read,scalar_row)
+    items.push(method(name,"project_trusted",[param("bits",raw_ty,.Read)],projection,raw_view))
+    items.push(method(root,"project_trusted",[param("value",packed,.Read)],projection,packed_view))
+    items.push(count_method(mut b,s,name,packed,projection,raw_ty,scalar_row,exact,storage)?)
+    if as_word {
+        items.push(word_impl(mut b,s,row,storage,pack,count,opt,attempt,total,from_raw,valid,restored,texts)?)
+    }
+    std.meta.items(b,items)
+}

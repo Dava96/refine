@@ -1,0 +1,47 @@
+namespace literal_tests
+
+type Status = str where self == "OPEN" || self == "PAID" || self == "VOID"
+type Separator = str where self == "A|B" || self == ".*" || self == "[01]"
+type Tag = str where self == "V1"
+
+@derive(refine.BitPacked)
+struct Receipt { status: Status, label: Separator, tag: Tag, cancelled: bool }
+
+test "ordinary string equality drives packing without a repeated pattern" {
+    let states: Vec<str> = ["OPEN","PAID","VOID"]
+    let labels: Vec<str> = ["A|B",".*","[01]"]
+    assert Receipt.packed_bits() == 5
+    assert Receipt.domains().status.width == 2 && Receipt.domains().tag.width == 0
+    for raw in 0u64..256 {
+        let state = raw%4
+        let code = (raw/4)%4
+        let valid = raw < 32 && state != 3 && code != 3
+        if Receipt.from_raw(raw) is .Some(r) {
+            assert valid && r.status == states[state] && r.label == labels[code]
+            assert r.tag == "V1" && r.cancelled == (raw >= 16) && r.pack().raw() == raw
+        } else { assert !valid }
+    }
+}
+
+@derive(refine.BitPacked)
+struct Legacy {
+    @refine.BitPacked(pattern: "VOID|OPEN|PAID")
+    status: Status,
+}
+
+test "explicit pattern order overrides string inference" {
+    assert Legacy.from_raw(0) is .Some(x) && x.status == "VOID"
+    assert Legacy.from_raw(1) is .Some(y) && y.status == "OPEN"
+    assert Legacy.from_raw(2) is .Some(z) && z.status == "PAID"
+}
+
+type Flag = str where self == "Y" || self == "N"
+@derive(refine.BitPacked)
+struct Answer { flag: Flag }
+
+test "declaration order does not imply alphabetical order" {
+    assert Answer.packed_bits() == 1
+    assert Answer.from_raw(0) is .Some(y) && y.flag == "Y"
+    assert Answer.from_raw(1) is .Some(n) && n.flag == "N"
+    assert !Answer.domains().flag.order_preserving()
+}

@@ -1,0 +1,24 @@
+namespace refine
+
+// Translate signed values into increasing unsigned order. Every intermediate
+// fits its type, including both ends of i64.
+pub fn wi8(x: i8) -> u64 { (x.to_i64() + 128).to_u64() }
+pub fn wi16(x: i16) -> u64 { (x.to_i64() + 32768).to_u64() }
+pub fn wi32(x: i32) -> u64 { (x.to_i64() + 2147483648).to_u64() }
+pub fn wi64(x: i64) -> u64 {
+    if x < 0 { (x - std.i64.MIN).to_u64() } else { x.to_u64() + 9223372036854775808u64 }
+}
+pub fn ni8(x: u64) -> i8 { (x.to_i64() - 128).to_i8() }
+pub fn ni16(x: u64) -> i16 { (x.to_i64() - 32768).to_i16() }
+pub fn ni32(x: u64) -> i32 { (x.to_i64() - 2147483648).to_i32() }
+pub fn ni64(x: u64) -> i64 {
+    if x < 9223372036854775808u64 { std.i64.MIN + x.to_i64() }
+    else { (x - 9223372036854775808u64).to_i64() }
+}
+
+fn signed_bias(kind: std.meta.Scalar) -> u64 {
+    match kind {
+        .I8 => 128u64, .I16 => 32768u64, .I32 => 2147483648u64, .I64 => 9223372036854775808u64,
+        _ => 0u64
+    }
+}

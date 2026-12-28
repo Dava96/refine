@@ -1,0 +1,60 @@
+namespace refine
+
+fn check_equal(rows: Dense, expected: Vec<u64>, code: u64) {
+    let total = 0u64
+    for raw in expected { if raw == code { total += 1 } }
+    assert rows.count_equal(code) == total
+}
+
+test "dense block counts agree with unpacked storage after edits at every width" {
+    let mask = 0u64
+    let state = 1741214137u64
+    for width in 0u64..65 {
+        let rows = Dense.new(width,0)
+        let values: Vec<u64> = []
+        assert rows.count_equal(0) == 0
+        for i in 0u64..257 {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            let x = if i%5 == 0 { mask } else if i%7 == 0 { 0u64 } else { state & mask }
+            values.push(x)
+            assert rows.push(x)
+            if i == 62 || i == 63 || i == 64 || i == 255 || i == 256 {
+                check_equal(rows,values,0)
+                check_equal(rows,values,mask)
+                check_equal(rows,values,x)
+                if width < 64 { assert rows.count_equal(mask+1) == 0 }
+            }
+        }
+        assert rows.set(63,mask)
+        values[63] = mask
+        for i in 0u64..13 {
+            assert rows.swap_remove(23+i)
+            assert (try values.swap_remove(23+i)).ok() is .Some(_)
+        }
+        check_equal(rows,values,mask)
+        check_equal(rows,values,0)
+        check_equal(rows,values,values[77])
+        rows.clear()
+        assert rows.count_equal(0) == 0
+        mask = (mask << 1) | 1
+    }
+}
+
+test "dense block zero detection isolates adjacent lanes and ignores tail padding" {
+    for width in 1u64..33 {
+        let mask = (1u64 << width)-1
+        let rows = Dense.new(width,0)
+        let n = 1300u64
+        for i in 0u64..n { assert rows.push(0) }
+        assert rows.count_equal(0) == n
+        for i in 0u64..64 {
+            assert rows.set(64+i,1u64 << (i%width))
+            assert rows.count_equal(0) == n-i-1
+        }
+        for i in 0u64..n { assert rows.set(i,mask) }
+        assert rows.count_equal(mask) == n
+        assert rows.count_equal(0) == 0
+    }
+}

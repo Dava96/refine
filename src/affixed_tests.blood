@@ -1,0 +1,77 @@
+namespace affixed_tests
+
+type File = str where str.ends_with(self,".blood")
+@derive(refine.Affixed)
+struct Source { path: File }
+
+type Location = str where str.starts_with(self,"src/") && str.ends_with(self,".blood")
+@derive(refine.Affixed)
+struct Module { path: Location }
+
+test "infer filename suffix and check restored values" {
+    let files = Source.pool()
+    assert files.append("test.blood")
+    assert files.middle_bytes() == 4
+    assert !files.append("test.txt")
+    assert Source.from_text("bad") is .None
+    let .Some(path) = files.get(0) else { assert false; return }
+    assert Source.from_text(move path) is .Some(x) && x.path == "test.blood"
+    let modules = Module.pool()
+    assert modules.append("src/猫.blood")
+    assert modules.middle_bytes() == 3
+}
+
+type Resource = str where str.starts_with(self,"asset:")
+@derive(refine.Affixed)
+struct Asset { name: Resource }
+
+type Reversed = str where str.ends_with(self,".blood") && str.starts_with(self,"src/")
+@derive(refine.Affixed)
+struct Backwards { name: Reversed }
+
+test "derived affixes agree with original predicates and preserve inputs on rejection" {
+    let suffix = Source.pool()
+    let prefix = Asset.pool()
+    let both = Module.pool()
+    let reversed = Backwards.pool()
+    let parts: Vec<str> = ["","src/","asset:",".blood",".Blood",".bloodx","é","猫","a\0b","🦊",".blood.blood"]
+    for a in parts {
+        for b in parts {
+            for c in parts {
+                let s = a.concat(b).concat(c)
+                let end = s.ends_with(".blood")
+                let start = s.starts_with("src/")
+                let count = suffix.len()
+                let bytes = suffix.middle_bytes()
+                assert suffix.append(s) == end
+                assert prefix.append(s) == s.starts_with("asset:")
+                assert both.append(s) == (start && end)
+                assert reversed.append(s) == (start && end)
+                assert (Source.from_text(s.clone()) is .Some(_)) == end
+                if end {
+                    assert suffix.len() == count+1 && suffix.middle_bytes() == bytes+s.len()-6
+                    assert suffix.get(count) is .Some(x) && x == s
+                } else {
+                    assert suffix.len() == count && suffix.middle_bytes() == bytes
+                }
+                if start && end {
+                    assert both.get(both.len()-1) is .Some(y) && y == s
+                    assert reversed.get(reversed.len()-1) is .Some(z) && z == s
+                }
+            }
+        }
+    }
+    assert both.payload_bytes() == reversed.payload_bytes()
+}
+
+type Spaced = str where str.ends_with(self," .blood ")
+@derive(refine.Affixed)
+struct Padded { name: Spaced }
+
+test "spaces inside a suffix remain significant" {
+    let paths = Padded.pool()
+    assert paths.append(" .blood ")
+    assert !paths.append(" .blood")
+    assert paths.middle_bytes() == 0
+    assert paths.get(0) is .Some(path) && path == " .blood "
+}

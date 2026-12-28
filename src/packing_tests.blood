@@ -1,0 +1,78 @@
+namespace refine_tests
+
+type Month = u8 where 1 <= self && self <= 12
+type Fixed = u8 where self >= 7 && self <= 7
+type Byte = u16 where self <= 255
+type Large = u64 where self >= 1 && self <= 18446744073709551615
+type Top = u8 where self >= 251 && self <= 255
+
+@derive(Copy, refine.BitPacked)
+struct Flag { month: Month, active: bool, version: Fixed }
+
+@derive(Copy, refine.BitPacked)
+struct Full { code: Byte }
+
+@derive(Copy, refine.BitPacked)
+struct Wide { number: Large }
+
+@derive(Copy, refine.BitPacked)
+struct NearLimit { number: Top }
+
+test "singletons cost zero bits and unused high bits are rejected" {
+    let flag = Flag { month: 12, active: true, version: 7 }
+    assert Flag.packed_bits() == 5
+    assert flag.pack().bits == 27
+    assert flag.try_pack() is .Some(p) && p.unpack() is .Some(v) && v.active && v.version == 7
+    assert Flag.niche() is .Some(empty) && empty.bits == 32 && empty.unpack() is .None
+    let bad = Flag.Packed { bits: 128 }
+    assert bad.unpack() is .None
+}
+
+test "no spare code when every byte is valid" {
+    assert Full.niche() is .None
+    for i in 0u64..256 {
+        let raw = Full.Packed { bits: i.to_u8() }
+        assert raw.unpack() is .Some(x) && x.code == i.to_u16()
+    }
+}
+
+test "invalid offsets are rejected before narrowing or adding the lower bound" {
+    let bad = NearLimit.Packed { bits: 7 }
+    assert bad.unpack() is .None
+    let invalid = Wide.Packed { bits: std.u64.MAX }
+    assert invalid.unpack() is .None
+    let last = Wide.Packed { bits: std.u64.MAX - 1 }
+    assert last.unpack() is .Some(v) && v.number == std.u64.MAX && v.pack().bits == last.bits
+    assert Wide.packed_bits() == 64
+}
+
+type Key = u32 where self <= 16777215
+@derive(Copy, refine.BitPacked)
+struct Entry { key: Key }
+
+test "one spare byte provides 255 distinct sentinel words" {
+    assert Entry.spare_bits() == 8 && std.mem.size_of<Entry.Packed>() == 4
+    for i in 0u64..255 {
+        assert Entry.niche_at(i) is .Some(p) && p.bits.to_u64() == ((i + 1) << 24) && p.unpack() is .None
+    }
+    assert Entry.niche_at(255) is .None && Entry.niche_at(std.u64.MAX) is .None
+    assert Full.niche_at(0) is .None
+}
+
+type Whole = u64 where self <= 18446744073709551615
+
+@derive(Copy, refine.BitPacked)
+struct Edge { word: Whole, version: Fixed }
+
+@derive(Copy, refine.BitPacked)
+struct Constant { version: Fixed }
+
+test "zero-width fields work alone and after all 64 bits are occupied" {
+    let edge = Edge { word: Whole(std.u64.MAX), version: 7 }
+    assert Edge.packed_bits() == 64 && Edge.niche() is .None
+    assert edge.pack().unpack() is .Some(x) && x.word == std.u64.MAX && x.version == 7
+    let constant = Constant { version: 7 }
+    assert Constant.packed_bits() == 0 && Constant.spare_bits() == 8
+    assert constant.pack().bits == 0 && constant.pack().unpack() is .Some(v) && v.version == 7
+    assert Constant.niche_at(254) is .Some(p) && p.bits == 255 && p.unpack() is .None
+}

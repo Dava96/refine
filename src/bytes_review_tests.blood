@@ -1,0 +1,114 @@
+namespace refine_tests
+
+test "byte helpers preserve adjacent bits at every width and alignment" {
+    let value = 11936128518282651045u64
+    for width in 0u64..65 {
+        for offset in 0u64..8 {
+            let data: [u8; 9] = [255; 9]
+            refine.put_bits(mut data,offset,width,value)
+            let expected = 0u64
+            for i in 0u64..72 {
+                let bit = (data[i/8].to_u64() >> (i%8)) & 1
+                if i < offset || i >= offset + width { assert bit == 1 }
+                else {
+                    let source = (value >> (i - offset)) & 1
+                    assert bit == source
+                    expected |= source << (i - offset)
+                }
+            }
+            assert refine.get_bits(data,offset,width) == expected
+        }
+    }
+}
+
+type Lower63 = u64 where self <= 9223372036854775807
+type Lower7 = u8 where self <= 127
+
+@refine.BitPacked(exact)
+@derive(Copy, refine.BitPacked)
+struct WideBytes { head: Whole, flag: bool, number: Option<Lower63>, tail: Lower7 }
+
+test "unaligned 64-bit optional payload and record markers after bit 64" {
+    assert WideBytes.packed_bits() == 136 && WideBytes.spare_bits() == 0
+    assert WideBytes.domains().number.offset == 65 && WideBytes.domains().number.width == 64
+    let x = WideBytes { head: Whole(std.u64.MAX), flag: true, number: .None, tail: 127 }
+    let raw = x.pack().raw()
+    for i in 0u64..8 { assert raw[i] == 255 }
+    assert raw[8] == 1 && raw[16] == 255
+    for i in 9u64..16 { assert raw[i] == 0 }
+    assert WideBytes.from_raw(raw) is .Some(y) && y.number is .None && y.tail == 127 && y.flag
+    raw[16] = 254
+    for i in 8u64..16 { raw[i] = 255 }
+    assert WideBytes.from_raw(raw) is .Some(y) && y.number is .Some(n) && n == (std.u64.MAX >> 1)
+    let .Some(first) = WideBytes.niche() else { assert false; return }
+    assert first.unpack() is .None && first.bits[8] == 2 && first.bits[16] == 1
+    let limit = std.u64.MAX >> 1
+    let .Some(last) = WideBytes.niche_at(limit - 1) else { assert false; return }
+    assert last.unpack() is .None && last.bits[8] == 254 && last.bits[16] == 1
+    for i in 0u64..8 { assert last.bits[i] == 0 }
+    for i in 9u64..16 { assert last.bits[i] == 255 }
+    assert WideBytes.niche_at(limit) is .None && WideBytes.niche_at(std.u64.MAX) is .None
+}
+
+@refine.BitPacked(exact)
+@derive(Copy, refine.BitPacked)
+struct FixedBytes { tag: Fixed }
+
+test "exact zero-bit records reserve a byte and reject all padding" {
+    let x = FixedBytes { tag: 7 }
+    assert FixedBytes.packed_bits() == 0 && x.pack().raw()[0] == 0
+    assert FixedBytes.from_raw([0]) is .Some(y) && y.tag == 7
+    for i in 0u64..255 {
+        assert FixedBytes.niche_at(i) is .Some(p) && p.bits[0].to_u64() == i + 1 && p.unpack() is .None
+    }
+    assert FixedBytes.niche_at(255) is .None
+}
+
+type EightBytes = str where self.len() == 8
+
+@refine.BitPacked(exact)
+@derive(refine.BitPacked)
+struct TextBytes {
+    head: Whole,
+    active: bool,
+    @refine.BitPacked(bytes: 8)
+    label: EightBytes,
+    tail: Lower7,
+}
+
+test "exact fixed text spans nine bytes and validates shifted UTF-8 markers" {
+    let x = TextBytes { head: Whole(42), active: true, label: EightBytes("éABCDEF"), tail: 127 }
+    let .Some(packed) = x.try_pack() else { assert false; return }
+    let raw = packed.raw()
+    assert raw[0] == 42 && raw[8] == 135 && raw[9] == 83 && raw[10] == 131 && raw[16] == 254
+    assert TextBytes.from_raw(raw) is .Some(y) && y.active && y.label == "éABCDEF" && y.tail == 127
+    for i in 0u64..11 {
+        let .Some(marker) = TextBytes.niche_at(i) else { assert false; return }
+        assert marker.bits[8].to_u64() == 234 + 2*i && marker.bits[9] == 1 && marker.unpack() is .None
+    }
+    assert TextBytes.niche_at(11) is .None
+}
+
+type FourBytes = str where self.len() == 4
+
+@refine.BitPacked(exact)
+@derive(refine.BitPacked)
+struct PatternBytes {
+    head: Whole,
+    active: bool,
+    @refine.BitPacked(pattern: "[a-z][0-9]{3}")
+    code: FourBytes,
+}
+
+test "pattern markers target the decimal group at absolute bit 70" {
+    let x = PatternBytes { head: Whole(0), active: true, code: FourBytes("z999") }
+    let raw = x.pack().raw()
+    assert raw[8] == 243 && raw[9] == 249
+    assert PatternBytes.from_raw(raw) is .Some(y) && y.active && y.code == "z999"
+    for i in 0u64..24 {
+        let .Some(marker) = PatternBytes.niche_at(i) else { assert false; return }
+        let high = marker.bits[8].to_u64() | (marker.bits[9].to_u64() << 8)
+        assert high == ((1000 + i) << 6) && marker.unpack() is .None
+    }
+    assert PatternBytes.niche_at(24) is .None
+}

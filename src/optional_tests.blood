@@ -1,0 +1,71 @@
+namespace refine_tests
+
+@derive(Copy, refine.BitPacked)
+struct Tagged { month: Option<Month> }
+
+@derive(Copy, refine.BitPacked)
+struct Compact {
+    @refine.BitPacked(niche)
+    month: Option<Month>,
+}
+
+test "optional month only uses spare codes when requested" {
+    assert Tagged.packed_bits() == 5 && Compact.packed_bits() == 4
+    let empty = Tagged { month: .None }
+    let missing = Compact { month: .None }
+    assert empty.pack().bits == 16 && missing.pack().bits == 12
+    let last = Compact { month: .Some(12) }
+    assert last.pack().bits == 11
+    assert last.pack().unpack() is .Some(r) && r.month is .Some(v) && v == 12
+}
+
+test "both policies reject noncanonical raw bytes" {
+    for i in 0u64..256 {
+        let normal = Tagged.Packed { bits: i.to_u8() }
+        let small = Compact.Packed { bits: i.to_u8() }
+        if normal.unpack() is .Some(v) {
+            assert v.pack().bits == normal.bits
+            if i == 16 { assert v.month is .None }
+            else { assert v.month is .Some(m) && m.to_u64() == i + 1 && i < 12 }
+        } else { assert i >= 12 && i != 16 }
+        if small.unpack() is .Some(v) {
+            assert v.pack().bits == small.bits
+            if i == 12 { assert v.month is .None }
+            else { assert v.month is .Some(m) && m.to_u64() == i + 1 && i < 12 }
+        } else { assert i > 12 }
+    }
+}
+
+type Year = u16 where self >= 2000 && self <= 2099
+type Rank = u32 where self >= 100 && self <= 111
+type Tiny = u64 where self >= 18446744073709551611 && self <= 18446744073709551615
+
+@derive(Copy, refine.BitPacked)
+struct Mixed {
+    flag: bool,
+    @refine.BitPacked(niche)
+    year: Option<Year>,
+    rank: Option<Rank>,
+    @refine.BitPacked(niche)
+    tiny: Option<Tiny>,
+}
+
+test "mixed policies handle other unsigned types and reserve distinct record markers" {
+    assert Mixed.packed_bits() == 16
+    let item = Mixed { flag: true, year: .None, rank: .Some(111), tiny: .None }
+    assert item.pack().unpack() is .Some(x) && x.flag && x.year is .None && x.rank is .Some(r) && r == 111 && x.tiny is .None
+    let other = Mixed { flag: false, year: .Some(2099), rank: .None, tiny: .Some(18446744073709551615) }
+    assert other.try_pack() is .Some(p) && p.unpack() is .Some(y) && !y.flag && y.year is .Some(v) && v == 2099 && y.rank is .None && y.tiny is .Some(t) && t == std.u64.MAX
+    assert Mixed.niche() is .Some(z) && z.bits == 202 && z.unpack() is .None
+    let bad = Mixed.Packed { bits: 57344 }
+    assert bad.unpack() is .None
+}
+
+@derive(Copy, refine.BitPacked)
+struct AllCodes { value: Option<Byte>, version: Option<Fixed> }
+
+test "a full domain and a singleton can both use a separate bit" {
+    assert AllCodes.packed_bits() == 10
+    let row = AllCodes { value: .Some(255), version: .None }
+    assert row.pack().unpack() is .Some(r) && r.value is .Some(v) && v == 255 && r.version is .None
+}

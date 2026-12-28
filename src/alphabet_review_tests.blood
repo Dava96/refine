@@ -1,0 +1,19 @@
+namespace refine
+
+test "alphabet inference declines unknown expressions, mixed alternatives and unsupported literals" {
+    let hex = "std.enc.is_lower_hex(self)"
+    let length = "self.len == 2"
+    let literal = r#"std.text.eq_ignore_ascii_case(self, "OK")"#
+    assert alphabet_pattern(hex) is .None
+    assert alphabet_pattern(hex.concat(" || ").concat(length)) is .None
+    assert alphabet_pattern(r#"self.len == 2 && std.enc.is_lower_hex(self) || self == "zz""#) is .None
+    assert alphabet_pattern(hex.concat(" && self.len == 17")) is .None
+    assert alphabet_pattern(hex.concat(" && self.len == 0")) is .None
+    assert alphabet_pattern(length.concat(" && std.enc.is_lower_hex(other)")) is .None
+    assert alphabet_pattern(literal.concat(" || ").concat(length)) is .None
+    assert alphabet_pattern(literal.concat(" && authorized(self)")) is .None
+    assert alphabet_pattern(r#"std.text.eq_ignore_ascii_case(self, "ö")"#) is .None
+    assert alphabet_pattern(r#"std.text.eq_ignore_ascii_case(other, "OK")"#) is .None
+    assert alphabet_pattern(r#"std.text.eq_ignore_ascii_case(self, "\n")"#) is .None
+    assert alphabet_pattern(r#"std.text.eq_ignore_ascii_case(self, "")"#) is .None
+}

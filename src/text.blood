@@ -1,0 +1,28 @@
+namespace refine
+
+
+pub fn fits_text(value: str, prefix: str, n: u64) -> bool {
+    n <= 8 && value.starts_with(prefix) && value.len() - prefix.len() == n
+}
+
+pub fn text_bits(value: str, prefix: str, n: u64) -> u64 {
+    assert n <= 8 && fits_text(value,prefix,n)
+    let start = prefix.len()
+    let word = 0u64
+    for i in start..value.len() {
+        word = word | (value.byte(i).to_u64() << ((i - start) * 8))
+    }
+    word
+}
+
+// A malformed nonempty suffix becomes an empty string. The generated
+// exact-length predicate always rejects it before refined construction.
+pub fn read_text(word: u64, prefix: str, n: u64) -> str {
+    assert n <= 8
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0..n { bytes[i] = ((word >> (8 * i)) & 255).to_u8() }
+    if (try std.text.from_utf8_slice(bytes[0..n])).ok() is .Some(tail) {
+        return prefix.concat(tail)
+    }
+    ""
+}

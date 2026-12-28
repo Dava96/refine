@@ -1,0 +1,112 @@
+namespace refine
+
+type MenuChoice = str where self == "OPEN" || self == "PAID" || self == "VOID"
+@derive(PackedWord)
+struct MenuEntry { choice: MenuChoice, flagged: bool }
+const MENU: DecodeTable<MenuEntry> = precompute<MenuEntry>(MenuEntry.packed_bits()) { raw => MenuEntry.from_raw(raw) }
+
+test "precomputed records preserve non-contiguous field codes and reject padding" {
+    assert MENU.len() == 7
+    assert MENU.get(3) is .None && MENU.get(4) is .Some(entry) && entry.flagged
+    for raw in 0u64..256 {
+        if MenuEntry.from_raw(raw) is .Some(expected) {
+            assert MENU.get(raw) is .Some(actual) && expected.choice == actual.choice &&
+                expected.flagged == actual.flagged && actual.pack().raw() == raw
+        } else { assert MENU.get(raw) is .None }
+    }
+    assert MENU.get(std.u64.MAX) is .None
+}
+
+type SmallChoice = u8 where self <= 4
+@derive(Copy, BitPacked)
+struct OptPair {
+    tagged: Option<SmallChoice>,
+    @BitPacked(niche)
+    compact: Option<SmallChoice>,
+}
+const CHOICES: DecodeTable<OptPair> = precompute<OptPair>(OptPair.packed_bits()) { raw => OptPair.from_raw(raw) }
+
+test "table keeps valid absence distinct from a failed lookup for both option encodings" {
+    for raw in 0u64..256 {
+        let a = raw % 16
+        let b = raw / 16
+        let valid = (a < 5 || a == 8) && b <= 5
+        assert (OptPair.from_raw(raw) is .Some(_)) == valid
+        if CHOICES.get(raw) is .Some(x) {
+            assert valid && x.pack().raw() == raw
+            assert (x.tagged is .None) == (a == 8)
+            assert (x.compact is .None) == (b == 5)
+        } else { assert !valid }
+    }
+}
+
+type AllowedLetter = str where self != "B" && self != "D"
+@derive(PackedWord)
+struct Letter {
+    @BitPacked(pattern: "[A-D]")
+    value: AllowedLetter,
+}
+const LETTERS: DecodeTable<Letter> = precompute_word<Letter>()
+test "full business rule can reject interior and final grammar positions" {
+    assert LETTERS.len() == 3
+    for raw in 0u64..256 {
+        if LETTERS.get(raw) is .Some(item) {
+            assert (raw == 0 && item.value == "A") || (raw == 2 && item.value == "C")
+            assert Letter.from_raw(raw) is .Some(y) && y.value == item.value
+        } else { assert raw != 0 && raw != 2 && Letter.from_raw(raw) is .None }
+    }
+}
+
+test "zero bits still decode one candidate, all-invalid tables have no entries" {
+    let ok = precompute<u64>(0) { raw => .Some(raw) }
+    assert ok.len() == 1 && ok.get(0) is .Some(value) && value == 0
+    assert ok.get(1) is .None
+    let empty = precompute<u64>(0) { _ => .None }
+    assert empty.len() == 0 && empty.get(0) is .None
+}
+
+test "the largest table respects every index and rejects high padding bits" {
+    let table = precompute<u64>(12) { raw => .Some(raw) }
+    assert table.len() == 4096
+    for raw in 0u64..4096 {
+        assert table.get(raw) is .Some(x) && x == raw
+        assert table.get(raw+4096) is .None
+    }
+    assert table.get(std.u64.MAX) is .None
+}
+
+test "every acceptance mask on a three-bit decoder preserves index and trailing extent" {
+    for mask in 0u64..256 {
+        let model = precompute<u64>(3) { raw =>
+            if ((mask >> raw) & 1) == 1 { .Some(100+raw) } else { .None }
+        }
+        let expected = 0u64
+        for raw in 0u64..8 {
+            let accepted = (mask & (1u64 << raw)) != 0
+            if accepted { expected = raw+1 }
+            if model.get(raw) is .Some(x) {
+                assert accepted && x == raw+100
+            } else { assert !accepted }
+        }
+        assert model.len() == expected && model.get(8) is .None
+    }
+}
+
+test "precomputed pattern encoders preserve holes and reject unknown inputs" {
+    assert precompute_pattern(.None) is .None
+    assert precompute_pattern(pattern("[0-9]{4}")) is .None
+    for spec in ["(EU|US)-(R[0-9]{1,2}|(X|XR)[0-9])","(Z|A|R)[01]","X[ab]{0,2}","literal","[0-9]{3}"] {
+        let fmt = pattern(spec)
+        let .Some(table) = precompute_pattern(fmt) else { assert false; return }
+        let .Some(domain) = pattern_domain(spec) else { assert false; return }
+        for code in 0u64..(1u64 << domain.width) {
+            if decode(code,fmt) is .Some(s) {
+                assert table.encode(s) is .Some(k) && k == code
+                assert encode(s,fmt) is .Some(n) && n == code
+            }
+        }
+        for invalid in ["","é","EU-R100","EU-XR","ZZ","z1","Xaaa","0000","literal!"] {
+            assert encode(invalid,fmt) is .None && table.encode(invalid) is .None
+        }
+    }
+}

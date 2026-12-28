@@ -1,0 +1,25 @@
+namespace refine
+
+test "fixed byte layouts refuse hidden and partial rules and bound primitive offsets" {
+    let size = "self.len == 4"
+    let ending = r#"std.text.ends_with(self, "xy")"#
+    let mid = r#"std.text.matches_at(self, 2, "xy")"#
+    assert fixed_layout(size.concat(" || ").concat(ending)) is .None
+    assert fixed_layout(size.concat(" && ")) is .None
+    assert fixed_layout(size.concat(" && allowed(self)")) is .None
+    assert fixed_layout("self.len == 9") is .None
+    assert fixed_layout("self.len == 18446744073709551616") is .None
+    assert fixed_layout("self.len == 18446744073709551615") is .None
+    assert fixed_layout("self.len == 3 && self.len == 4") is .None
+    assert fixed_layout("self.len <= 4") is .None
+    assert fixed_layout("std.text.char_count(self) == 4") is .None
+    assert fixed_layout("std.text.len(other) == 4") is .None
+    assert fixed_layout(r#"self.len == 4 && std.text.matches_at(self,18446744073709551615,"xy")"#) is .None
+    assert fixed_layout(r#"self.len == 4 && std.text.matches_at(self,3,"xy")"#) is .None
+    assert fixed_layout(r#"self.len == 4 && std.text.starts_with(self,"ab") && std.text.matches_at(self,1,"c")"#) is .None
+    assert fixed_layout(r#"self.len == 4 && std.text.ends_with(self,"\n")"#) is .None
+    assert fixed_layout(size.concat(" && ").concat(ending).concat(" && ").concat(mid)) is .Some(layout) &&
+        layout.bytes == 2 && layout.template == "\0\0xy"
+    assert fixed_layout(r#"std.text.starts_with(self," &") && self.len == 4 && std.text.ends_with(self,"& ")"#) is .Some(m) &&
+        m.bytes == 0 && m.template == " && "
+}

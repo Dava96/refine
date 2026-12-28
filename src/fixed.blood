@@ -1,0 +1,132 @@
+namespace refine
+
+// Zero marks a variable UTF-8 byte. All literals in a template are
+// printable ASCII, so each contiguous run of holes is valid UTF-8 on its own.
+struct FixedLayout { template: str, bytes: u64 }
+priv struct FixedPart { suffix: bool, at: u64, literal: str }
+priv const TEMPLATE_LIMIT: u64 = 256
+
+// Roll back on failure so other recognizers can try this atom.
+fn fixed_length(rule: str, mut i: u64) -> Option<u64> {
+    let j = i
+    if !token(rule,mut j,"self.len") &&
+        !(token(rule,mut j,"std.text.len") && token(rule,mut j,"(") &&
+            token(rule,mut j,"self") && token(rule,mut j,")")) { return .None }
+    if !token(rule,mut j,"==") { return .None }
+    let .Some(n) = decimal(rule,mut j) else { return .None }
+    i = j
+    .Some(n)
+}
+
+priv fn fixed_part(rule: str, mut i: u64) -> Option<FixedPart> {
+    let suffix = token(rule,mut i,"std.text.ends_with")
+    let internal = !suffix && token(rule,mut i,"std.text.matches_at")
+    if !suffix && !internal && !token(rule,mut i,"std.text.starts_with") { return .None }
+    if !token(rule,mut i,"(") || !token(rule,mut i,"self") || !token(rule,mut i,",") { return .None }
+    let at = 0u64
+    if internal {
+        let .Some(n) = decimal(rule,mut i) else { return .None }
+        if !token(rule,mut i,",") { return .None }
+        at = n
+    }
+    if !token(rule,mut i,"\"") { return .None }
+    let text = ""
+    while i < rule.len() && rule.byte(i) != 34 {
+        let c = rule.byte(i)
+        if c < 32 || c > 126 || c == 36 || c == 92 || text.len() == TEMPLATE_LIMIT { return .None }
+        text.push_byte(c & 127)
+        i += 1
+    }
+    if !token(rule,mut i,"\"") || !token(rule,mut i,")") { return .None }
+    .Some(FixedPart { suffix, at, literal: move text })
+}
+
+fn fixed_layout(rule: str) -> Option<FixedLayout> {
+    let i = 0u64
+    let length: Option<u64> = .None
+    let parts: Vec<FixedPart> = []
+    while i < rule.len() {
+        if fixed_length(rule,mut i) is .Some(n) {
+            if n > TEMPLATE_LIMIT || (length is .Some(prev) && prev != n) { return .None }
+            length = .Some(n)
+        } else {
+            let .Some(part) = fixed_part(rule,mut i) else { return .None }
+            parts.push(move part)
+        }
+        skip(rule,mut i)
+        if i == rule.len() { break }
+        if !token(rule,mut i,"&&") || i == rule.len() { return .None }
+    }
+    let .Some(n) = length else { return .None }
+    let slots: [u8; 256] = [0; 256]
+    for part in parts {
+        let size = part.literal.len()
+        if size > n { return .None }
+        let at = if part.suffix { n-size } else { part.at }
+        if at > n-size { return .None }
+        for j in 0..size {
+            let c = part.literal.byte(j)
+            if slots[at+j] != 0 && slots[at+j] != c { return .None }
+            slots[at+j] = c
+        }
+    }
+    let template = ""
+    let bytes = 0u64
+    for j in 0..n {
+        if slots[j] == 0 { bytes += 1 }
+        template.push_byte(slots[j] & 127)
+    }
+    if bytes > 8 { return .None }
+    .Some(FixedLayout { template: move template, bytes })
+}
+
+pub fn fits_fixed(value: str, template: str) -> bool {
+    if template.len() > TEMPLATE_LIMIT || value.len() != template.len() { return false }
+    let bytes = 0u64
+    for i in 0..template.len() {
+        let c = template.byte(i)
+        if c == 0 { bytes += 1 }
+        else if value.byte(i) != c { return false }
+    }
+    bytes <= 8
+}
+
+// The refinement and derive together guarantee every omitted position.
+// Pack only the holes, in little-endian order.
+pub fn fixed_bits(value: str, template: str) -> u64 {
+    assert value.len() == template.len() && template.len() <= TEMPLATE_LIMIT
+    let shift = 0u64
+    let bits = 0u64
+    for i in 0..template.len() {
+        if template.byte(i) == 0 {
+            assert shift < 64
+            bits |= value.byte(i).to_u64() << shift
+            shift += 8
+        } else { assert template.byte(i) == value.byte(i) }
+    }
+    bits
+}
+
+pub fn read_fixed(word: u64, template: str) -> str {
+    assert template.len() <= TEMPLATE_LIMIT
+    if template.len() <= 8 {
+        let short: [u8; 8] = [0; 8]
+        return fill_fixed(mut short,word,template)
+    }
+    let long: [u8; 256] = [0; 256]
+    fill_fixed(mut long,word,template)
+}
+
+priv fn fill_fixed(mut bytes: [u8], word: u64, template: str) -> str {
+    let shift = 0u64
+    for i in 0..template.len() {
+        let c = template.byte(i)
+        if c == 0 {
+            assert shift < 64
+            bytes[i] = ((word >> shift) & 255).to_u8()
+            shift += 8
+        } else { bytes[i] = c }
+    }
+    if (try std.text.from_utf8_slice(bytes[0..template.len()])).ok() is .Some(text) { return text }
+    ""
+}

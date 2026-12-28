@@ -1,0 +1,88 @@
+namespace refine
+
+fn check_dense(v: Dense, expected: Vec<u64>) {
+    assert v.len() == expected.len()
+    let n = expected.len() * v.bits()
+    assert v.words().len() == (n+63)/64
+    if n % 64 != 0 { assert v.words()[n/64] >> (n % 64) == 0 }
+    for i in 0u64..expected.len() {
+        assert v.get(i) is .Some(x) && x == expected[i]
+    }
+}
+
+test "all dense widths and word offsets preserve adjacent codes" {
+    let mask = 0u64
+    for width in 0u64..65 {
+        let v = Dense.new(width,1)
+        let expected = Vec.with_capacity<u64>(65)
+        assert v.bits() == width && v.fits(mask)
+        for i in 0u64..65 {
+            let x = if i % 2 == 0 { mask } else { i & mask }
+            assert v.push(x)
+            expected.push(x)
+        }
+        check_dense(v,expected)
+        if width < 64 {
+            assert !v.push(mask+1) && !v.set(1,mask+1)
+            check_dense(v,expected)
+        }
+        for i in 0u64..65 {
+            let x = ~expected[i] & mask
+            assert v.set(i,x)
+            expected[i] = x
+            if i > 0 { assert v.get(i-1) is .Some(a) && a == expected[i-1] }
+            if i < 64 { assert v.get(i+1) is .Some(b) && b == expected[i+1] }
+        }
+        check_dense(v,expected)
+        while expected.len() != 0 {
+            let i = expected.len()/2
+            assert v.swap_remove(i)
+            assert (try expected.swap_remove(i)).ok() is .Some(_)
+            if expected.len() % 8 == 0 { check_dense(v,expected) }
+        }
+        assert v.push(mask)
+        v.clear()
+        assert v.len() == 0 && v.words().len() == 0 && v.push(0)
+        assert v.get(0) is .Some(x) && x == 0
+        mask = (mask << 1) | 1
+    }
+}
+
+test "dense input checks precede allocation and mutation" {
+    assert Dense.try_new(65,0) is .None
+    assert Dense.try_new(std.u64.MAX,std.u64.MAX) is .None
+    assert Dense.try_new(64,std.u64.MAX) is .None
+    assert Dense.try_new(0,std.u64.MAX) is .Some(_)
+    let v = Dense.new(5,0)
+    assert !v.swap_remove(0) && !v.set(0,1) && v.get(0) is .None
+    for i in 0u64..12 { assert v.push(0) }
+    assert v.push(31) && v.words()[0] == (15u64 << 60) && v.words()[1] == 1
+    assert !v.swap_remove(13) && !v.set(13,1) && v.get(std.u64.MAX) is .None
+    assert v.swap_remove(1) && v.words().len() == 1 && v.words()[0] == 992
+    assert v.push(0) && v.words()[0] == 992 && v.words()[1] == 0
+}
+
+test "dense appends after removal preserve zero padding across every width" {
+    let mask = 0u64
+    for width in 0u64..65 {
+        let rows = Dense.new(width,0)
+        for j in 0u64..130 {
+            assert rows.push(mask)
+            assert rows.swap_remove(j/2)
+            if width < 64 { assert !rows.push(mask+1) }
+            assert rows.push(0)
+            assert rows.get(j) is .Some(v) && v == 0
+            if j>0 { assert rows.get(j-1) is .Some(v) && v == mask }
+            let total = (j+1)*width
+            let size = (total+63)/64
+            assert rows.words().len() == size
+            if total%64 != 0 { assert rows.words()[size-1] >> (total%64) == 0 }
+            assert rows.set(j,mask)
+        }
+        for j in 0u64..130 { assert rows.get(j) is .Some(v) && v == mask }
+        rows.clear()
+        for j in 0u64..130 { assert rows.push(0) }
+        for x in rows.words() { assert x == 0 }
+        mask = (mask << 1) | 1
+    }
+}

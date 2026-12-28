@@ -1,0 +1,77 @@
+namespace refine_tests
+
+type AlmostAll = u64 where self != 18446744073709551614
+type Ends = u64 where self % 18446744073709551615 == 0
+type UpperOdds = u64 where 18446744073709551605 < self && self % 2 == 1
+type Scrambled = u64 where self == 18446744073709551615 || 17 == self || self == 17 || self == 0
+
+@derive(Copy, refine.BitPacked)
+struct NearWord {
+    @refine.BitPacked(niche)
+    item: Option<AlmostAll>,
+}
+
+test "boundary exclusion leaves exactly one code for absence in a 64 bit word" {
+    let d = NearWord.domains()
+    assert d.item.low == 0 && d.item.high == std.u64.MAX
+    assert d.item.strategy == "exclude" && d.item.width == 64 && d.item.bits == 64
+    assert d.item.cardinality() is .Some(n) && n == std.u64.MAX
+    assert d.item.niches == 1 && NearWord.niche() is .None
+    assert NearWord.from_raw(std.u64.MAX) is .Some(r) && r.item is .None && r.pack().raw() == std.u64.MAX
+    assert NearWord.from_raw(std.u64.MAX - 1) is .Some(r) && r.item is .Some(v) && v == std.u64.MAX && r.pack().raw() == std.u64.MAX - 1
+    assert NearWord.from_raw(std.u64.MAX - 2) is .Some(r) && r.item is .Some(v) && v == std.u64.MAX - 2
+}
+
+@derive(Copy, refine.BitPacked)
+struct SparseByte {
+    end: Ends,
+    @refine.BitPacked(niche)
+    odd: Option<UpperOdds>,
+    choice: Option<Scrambled>,
+    flag: bool,
+}
+
+test "boundary strides and sparse optional values reject every noncanonical byte" {
+    let d = SparseByte.domains()
+    assert d.end.bits == 1 && d.end.high == std.u64.MAX && d.end.strategy == "stride"
+    assert d.odd.low == std.u64.MAX - 8 && d.odd.high == std.u64.MAX
+    assert d.odd.offset == 1 && d.odd.bits == 3 && d.odd.width == 3 && d.odd.niches == 3
+    assert d.choice.strategy == "ordinal" && d.choice.niches == 1 && d.choice.offset == 4
+    assert d.choice.bits == 2 && d.choice.width == 3 && d.choice.cardinality() is .Some(n) && n == 3
+    for i in 0u64..256 {
+        let odd = (i >> 1) & 7
+        let choice = (i >> 4) & 7
+        if odd > 5 || choice == 3 || choice > 4 {
+            assert SparseByte.from_raw(i) is .None
+            continue
+        }
+        let .Some(row) = SparseByte.from_raw(i) else { assert false; return }
+        assert row.end == (i & 1) * std.u64.MAX && row.flag == (i >= 128)
+        if odd == 5 { assert row.odd is .None }
+        else { assert row.odd is .Some(v) && v == std.u64.MAX - 8 + 2 * odd }
+        if choice == 4 { assert row.choice is .None }
+        else {
+            let expected = if choice == 0 { 0u64 } else if choice == 1 { 17u64 } else { std.u64.MAX }
+            assert row.choice is .Some(v) && v == expected
+        }
+        assert row.pack().raw() == i
+    }
+    assert SparseByte.from_raw(256) is .None
+}
+
+type AllOdds = u64 where self % 2 == 1
+
+@derive(Copy, refine.BitPacked)
+struct OptionalOdds { item: Option<AllOdds> }
+
+test "boundary presence bit at position 63 keeps large niche indices exact" {
+    let top = 1u64 << 63
+    let d = OptionalOdds.domains()
+    assert d.item.bits == 63 && d.item.width == 64 && d.item.niches == 0
+    assert d.item.cardinality() is .Some(n) && n == top
+    assert OptionalOdds.from_raw(top - 1) is .Some(r) && r.item is .Some(v) && v == std.u64.MAX && r.pack().raw() == top - 1
+    assert OptionalOdds.from_raw(top) is .Some(r) && r.item is .None && r.pack().raw() == top
+    assert OptionalOdds.niche_at(top - 2) is .Some(p) && p.raw() == std.u64.MAX && p.unpack() is .None
+    assert OptionalOdds.niche_at(top - 1) is .None
+    assert OptionalOdds.niche_at(std.u64.MAX) is .None
+}

@@ -1,0 +1,103 @@
+namespace string_holes
+
+type Flag = str where self.len == 1 && self != "?"
+@derive(refine.PackedWord)
+struct Packed {
+    @refine.BitPacked(niche)
+    key: Option<Flag>,
+}
+@derive(refine.BitPacked)
+struct DefaultFlag { key: Option<Flag> }
+@derive(refine.BitPacked)
+struct Required { key: Flag }
+
+test "an excluded byte is only reassigned on request" {
+    assert Packed.packed_bits() == 8 && DefaultFlag.packed_bits() == 9
+    assert Packed.domains().key.optional
+    assert Packed.domains().key.storage_cardinality() is .Some(n) && n == 128
+    assert Packed.domains().key.unused_codes() == 128
+    assert Packed { key: .None }.pack().raw() == 63
+    assert DefaultFlag { key: .None }.pack().raw() == 256
+    for raw in 0u64..512 {
+        let valid = raw < 128 && raw != 63
+        assert (Required.from_raw(raw) is .Some(_)) == valid
+        if Packed.from_raw(raw) is .Some(v) {
+            assert raw < 128 && v.pack().raw() == raw
+            assert (v.key is .None) == (raw == 63)
+        } else { assert raw >= 128 }
+        if DefaultFlag.from_raw(raw) is .Some(v) {
+            assert valid || raw == 256
+            assert (v.key is .None) == (raw == 256)
+            assert v.pack().raw() == raw
+        } else { assert !valid && raw != 256 }
+    }
+}
+
+type Hex = str where std.enc.is_lower_hex(self) && self.len == 2 && self != "00"
+@derive(refine.PackedWord)
+struct Sample {
+    @refine.BitPacked(niche)
+    code: Option<Hex>,
+}
+const CACHE: refine.DecodeTable<Sample> = refine.precompute_word<Sample>()
+test "code zero can represent None and a lookup still returns a record" {
+    assert Sample.packed_bits() == 8 && Sample.niche() is .None
+    for i in 0u64..256 {
+        let .Some(row) = CACHE.get(i) else { assert false; return }
+        assert (row.code is .None) == (i == 0)
+        assert row.pack().raw() == i && refine.Word.encode<Sample>(row) == i
+    }
+}
+
+type Marker = str where self != "B"
+@derive(refine.BitPacked)
+struct Narrow {
+    @refine.BitPacked(niche, pattern: "[A-D]")
+    marker: Option<Marker>,
+}
+test "a narrower explicit alphabet still has preflight" {
+    let bad = Narrow { marker: .Some(Marker("X")) }
+    assert bad.try_pack() is .None
+    assert Narrow.from_raw(1) is .Some(v) && v.marker is .None
+    assert Narrow.from_raw(2) is .Some(w) && w.marker is .Some(c) && c == "C"
+    assert Narrow.from_raw(4) is .None
+}
+
+type Choice = str where self == "OPEN" || self == "PAID" || self == "VOID"
+@derive(refine.BitPacked)
+struct Choices {
+    @refine.BitPacked(niche)
+    compact: Option<Choice>,
+    tagged: Option<Choice>,
+}
+test "optional alternatives keep declared codes and spend a gap only by request" {
+    assert Choices.packed_bits() == 5
+    for i in 0u64..64 {
+        let a = i%4
+        let b = i/4
+        if Choices.from_raw(i) is .Some(row) {
+            assert b < 3 || b == 4
+            assert (row.compact is .None) == (a == 3)
+            assert (row.tagged is .None) == (b == 4)
+            assert row.pack().raw() == i
+        } else { assert b >= 3 && b != 4 }
+    }
+}
+
+type Short = str where str.starts_with(self,"#") && self.len == 2
+@derive(refine.BitPacked)
+struct Single {
+    @refine.BitPacked(niche)
+    text: Option<Short>,
+}
+test "the first variable byte cannot start with F5 and only one invalid spelling means missing" {
+    assert Single.packed_bits() == 8
+    assert !Single.domains().text.dense_codes()
+    assert Single.domains().text.unused_codes() == 127
+    for i in 0u64..256 {
+        if Single.from_raw(i) is .Some(row) {
+            assert (i < 128 || i == 245) && row.pack().raw() == i
+            assert (row.text is .None) == (i == 245)
+        } else { assert i >= 128 && i != 245 }
+    }
+}

@@ -1,0 +1,203 @@
+namespace refine
+
+// The largest valid ordinal always fits, even for all 2^64 inputs.
+// Only an irregular set needs a table. A hole is strictly interior.
+struct Encoding {
+    low: u64,
+    high: u64,
+    last: u64,
+    step: u64,
+    excluded: Option<u64>,
+    choices: Vec<u64>,
+}
+
+fn skip(rule: str, mut i: u64) {
+    while i < rule.len() {
+        let c = rule.byte(i)
+        if c != 32 && c != 9 && c != 10 && c != 13 { break }
+        i += 1
+    }
+}
+
+fn token(rule: str, mut i: u64, expected: str) -> bool {
+    skip(rule,mut i)
+    for j in 0..expected.len() {
+        if i+j >= rule.len() || rule.byte(i+j) != expected.byte(j) { return false }
+    }
+    i += expected.len()
+    true
+}
+
+fn decimal(rule: str, mut i: u64) -> Option<u64> {
+    skip(rule,mut i)
+    let start = i
+    let n = 0u64
+    while i < rule.len() {
+        let c = rule.byte(i)
+        if c < 48 || c > 57 { break }
+        let digit = c.to_u64() - 48
+        if n > (18446744073709551615u64 - digit) / 10 { return .None }
+        n = n * 10 + digit
+        i += 1
+    }
+    if start == i { .None } else { .Some(n) }
+}
+
+@derive(Copy)
+enum Clause {
+    Lower { n: u64 },
+    Upper { n: u64 },
+    Equal { n: u64 },
+    Exclude { n: u64 },
+    Modulo { divisor: u64, remainder: u64 },
+}
+
+fn endpoint(rule: str, mut i: u64, bias: u64) -> Option<u64> {
+    let negative = bias != 0 && token(rule,mut i,"-")
+    let .Some(n) = decimal(rule,mut i) else { return .None }
+    if bias == 0 { return .Some(n) }
+    if negative {
+        if n > bias { return .None }
+        return .Some(bias - n)
+    }
+    if n >= bias { return .None }
+    .Some(bias + n)
+}
+
+// Normalize operand order and open endpoints before intersecting bounds.
+fn clause(rule: str, mut i: u64, max: u64, bias: u64) -> Option<Clause> {
+    let reversed = !token(rule,mut i,"self")
+    let n = 0u64
+    if reversed {
+        let .Some(x) = endpoint(rule,mut i,bias) else { return .None }
+        n = x
+    } else if token(rule,mut i,"%") {
+        if bias != 0 { return .None }
+        let .Some(divisor) = decimal(rule,mut i) else { return .None }
+        if divisor == 0 || divisor > max || !token(rule,mut i,"==") { return .None }
+        let .Some(remainder) = decimal(rule,mut i) else { return .None }
+        if remainder >= divisor { return .None }
+        return .Some(.Modulo { divisor, remainder })
+    }
+    let equal = token(rule,mut i,"==")
+    let exclude = !equal && token(rule,mut i,"!=")
+    let lower = false
+    let strict = false
+    if !equal && !exclude {
+        if token(rule,mut i,">=") { lower = !reversed }
+        else if token(rule,mut i,"<=") { lower = reversed }
+        else if token(rule,mut i,">") { lower = !reversed; strict = true }
+        else if token(rule,mut i,"<") { lower = reversed; strict = true }
+        else { return .None }
+    }
+    if reversed {
+        if !token(rule,mut i,"self") { return .None }
+    } else {
+        let .Some(x) = endpoint(rule,mut i,bias) else { return .None }
+        n = x
+    }
+    if n > max { return .None }
+    if equal { return .Some(.Equal { n }) }
+    if exclude { return .Some(.Exclude { n }) }
+    if lower {
+        if strict && n == max { return .None }
+        if strict { n += 1 }
+        return .Some(.Lower { n })
+    }
+    if strict && n == 0 { return .None }
+    if strict { n -= 1 }
+    .Some(.Upper { n })
+}
+
+fn insert_choice(mut choices: Vec<u64>, n: u64) -> bool {
+    let j = 0u64
+    while j < choices.len() && choices[j] < n { j += 1 }
+    if j < choices.len() && choices[j] == n { return true }
+    if choices.len() == 32 { return false }
+    let k = choices.len()
+    choices.push(n)
+    while k > j {
+        let previous = choices[k - 1]
+        choices[k] = previous
+        k -= 1
+    }
+    choices[j] = n
+    true
+}
+
+fn alternatives(rule: str, mut i: u64, max: u64, bias: u64, first: u64) -> Option<Encoding> {
+    let choices: Vec<u64> = [first]
+    while true {
+        let .Some(.Equal { n }) = clause(rule,mut i,max,bias) else { return .None }
+        if !insert_choice(mut choices,n) { return .None }
+        if !token(rule,mut i,"||") { break }
+    }
+    if i != rule.len() { return .None }
+    let low = choices[0]
+    let last = choices.len() - 1
+    let high = choices[last]
+    let step = if last == 0 { 1u64 } else { choices[1] - low }
+    for j in 1..choices.len() {
+        if choices[j] - choices[j - 1] != step {
+            return .Some(Encoding { low, high, last, step: 1, excluded: .None, choices: move choices })
+        }
+    }
+    .Some(Encoding { low, high, last, step, excluded: .None, choices: [] })
+}
+
+fn analyze(rule: str, max: u64) -> Option<Encoding> { analyze_integer(rule,max,0) }
+
+fn analyze_integer(rule: str, max: u64, bias: u64) -> Option<Encoding> {
+    let i = 0u64
+    let low = 0u64
+    let high = max
+    let step = 1u64
+    let has_modulo = false
+    let remainder = 0u64
+    let excluded: Option<u64> = .None
+    let first = true
+    while true {
+        let .Some(term) = clause(rule,mut i,max,bias) else { return .None }
+        match term {
+            .Lower { n } => { if n > low { low = n } }
+            .Upper { n } => { if n < high { high = n } }
+            .Equal { n } => {
+                if n < low || n > high { return .None }
+                low = n
+                high = n
+                if first && token(rule,mut i,"||") {
+                    return alternatives(rule,mut i,max,bias,n)
+                }
+            }
+            .Exclude { n } => {
+                if excluded is .Some(_) || has_modulo { return .None }
+                excluded = .Some(n)
+            }
+            .Modulo { divisor, remainder: r } => {
+                if has_modulo || excluded is .Some(_) { return .None }
+                has_modulo = true
+                step = divisor
+                remainder = r
+            }
+        }
+        if low > high { return .None }
+        first = false
+        if !token(rule,mut i,"&&") { break }
+    }
+    if i != rule.len() { return .None }
+    if excluded is .Some(n) {
+        if n == low && n == high { return .None }
+        if n <= low || n >= high { excluded = .None }
+        if n == low { low += 1 }
+        if n == high { high -= 1 }
+    }
+    // Align to the first congruent value without overflowing low + step.
+    let residue = low % step
+    let delta = if residue <= remainder { remainder - residue } else { step - (residue - remainder) }
+    if delta > high - low { return .None }
+    low += delta
+    let last = (high - low) / step
+    high = low + last * step
+    if excluded is .Some(_) { last -= 1 }
+    .Some(Encoding { low, high, last, step, excluded, choices: [] })
+}

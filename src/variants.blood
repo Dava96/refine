@@ -1,0 +1,27 @@
+namespace refine
+
+// Declaration order is independent of the native discriminant representation.
+fn variant_code(mut b: std.meta.Builder, def: std.meta.Def, variants: Vec<std.meta.Variant>,
+    input: std.meta.Expr) -> std.meta.Expr {
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let pat = std.meta.push_pat(mut b,std.meta.PatNode.Variant {
+            ty: def, variant: variants[i].name.clone(), fields: []
+        })
+        let index = std.meta.u64_lit(mut b,i)
+        arms.push(std.meta.arm(mut b,pat,index))
+    }
+    std.meta.match_expr(mut b,input,arms)
+}
+
+fn variant_value(mut b: std.meta.Builder, def: std.meta.Def, variants: Vec<std.meta.Variant>,
+    code: std.meta.Expr) -> std.meta.Expr {
+    // The enclosing decoder checks the ordinal before constructing any value.
+    let value = std.meta.enum_unit(mut b,def,variants[0].name)
+    for i in 1..variants.len() {
+        let index = std.meta.u64_lit(mut b,i)
+        let next = std.meta.enum_unit(mut b,def,variants[i].name)
+        value = quote { if $code == $index { $next } else { $value } }
+    }
+    value
+}

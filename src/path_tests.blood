@@ -1,0 +1,52 @@
+namespace path_tests
+
+type Absolute = str where str.starts_with(self,r#"C:\"#)
+@derive(refine.Affixed)
+struct Local { path: Absolute }
+
+type Source = str where str.starts_with(self,"C:\\") && str.ends_with(self,".blood")
+@derive(refine.Affixed)
+struct Module { path: Source }
+
+test "only the declared root and extension are shared" {
+    let paths = Local.pool()
+    let modules = Module.pool()
+    let root = r#"C:\"#
+    for name in ["","a.blood","猫.blood","temp","src\\nested\\net.io\\client.blood","space here\\🗂"] {
+        let path = root.concat(name)
+        assert paths.append(path)
+        assert paths.get(paths.len()-1) is .Some(s) && s == path
+        assert modules.append(path) == path.ends_with(".blood")
+        assert (Module.from_text(path.clone()) is .Some(_)) == path.ends_with(".blood")
+    }
+    assert modules.middle_bytes() == 1+3+24
+    assert !paths.append("D:\\src\\x") && !paths.append("C:/src/x")
+}
+
+type WebText = str where str.starts_with(self,"http://") || str.starts_with(self,"https://")
+@derive(refine.Affixed)
+struct Link { value: WebText }
+
+test "one bit selects a scheme and the rest is unrestricted" {
+    let links = Link.pool()
+    assert links.selector_bits() == 1 && links.packed_bits() is .None
+    let tail = "example.org/α?q=x%20y#anchor"
+    for scheme in ["http://","https://"] {
+        let text = scheme.concat(tail)
+        assert links.append(text)
+        assert links.get(links.len()-1) is .Some(s) && s == text
+    }
+    assert links.middle_bytes() == 2*tail.len()
+    assert !links.append("ftp://example.org/") && !links.append("httpsx://example.org/")
+    assert links.append("https://")
+}
+
+test "bounded protocol alternatives retain their rank" {
+    let fmt = refine.pattern("(http|https)://")
+    for i in 0u64..2 {
+        let scheme = if i == 0 { "http://" } else { "https://" }
+        assert refine.encode(scheme,fmt) is .Some(rank) && rank == i
+        assert refine.decode(i,fmt) is .Some(actual) && actual == scheme
+    }
+    assert refine.decode(2,fmt) is .None
+}

@@ -1,0 +1,106 @@
+namespace alphabet_tests
+
+type Open = str where str.eq_ignore_ascii_case(self,"Open")
+type Colour = str where str.len(self) == 6 && std.enc.is_lower_hex(self)
+type HexByte = str where std.enc.is_lower_hex(self) && self.len == 2
+type HexWord = str where self.len == 16 && std.enc.is_lower_hex(self)
+type Label = str where str.eq_ignore_ascii_case(self,".A|b-0[]?")
+
+@derive(refine.PackedWord)
+struct Flags { spelling: Open }
+@derive(refine.BitPacked)
+struct Swatch { colour: Colour }
+@derive(refine.BitPacked)
+struct Small { value: HexByte }
+@derive(refine.BitPacked)
+struct Large { value: HexWord }
+@derive(refine.BitPacked)
+struct Punctuation { value: Label }
+@derive(refine.BitPacked)
+struct Original {
+    @refine.BitPacked(pattern: "[Oo][Pp][Ee][Nn]")
+    spelling: Open,
+    @refine.BitPacked(pattern: "[0-9a-f]{6}")
+    colour: Colour,
+}
+@derive(refine.BitPacked)
+struct Combined { spelling: Open, colour: Colour }
+
+test "ASCII case is encoded as a bit per letter with a set bit for lowercase" {
+    assert Flags.packed_bits() == 4 && !Flags.domains().spelling.order_preserving()
+    let variants: Vec<str> = ["O","o","P","p","E","e","N","n"]
+    for i in 0u64..16 {
+        let s = variants[i%2].concat(variants[2+i/2%2]).concat(variants[4+i/4%2]).concat(variants[6+i/8%2])
+        let f = Flags { spelling: Open(s.clone()) }
+        assert refine.Word.accepts<Flags>(f)
+        assert f.pack().raw() == i && refine.Word.encode<Flags>(f) == i
+        assert Flags.from_raw(i) is .Some(x) && x.spelling == s
+        let c = Colour("00a1ff")
+        let hand = Original { spelling: f.spelling.clone(), colour: c.clone() }
+        let inferred = Combined { spelling: f.spelling.clone(), colour: c.clone() }
+        assert inferred.pack().raw() == hand.pack().raw()
+    }
+    for i in 16u64..256 { assert Flags.from_raw(i) is .None }
+    assert Punctuation.packed_bits() == 2
+    assert Punctuation.from_raw(1) is .Some(x) && x.value == ".a|B-0[]?"
+}
+
+test "hex nibble model covers every byte, both clause orders and 64-bit endpoints" {
+    assert Swatch.packed_bits() == 24 && Small.packed_bits() == 8
+    assert Swatch.domains().colour.order_preserving()
+    let c = Swatch { colour: Colour("00a1ff") }
+    assert c.pack().raw() == 41471
+    assert c.pack().unpack() is .Some(x) && x.colour == "00a1ff"
+    assert Swatch.from_raw(16777216) is .None
+    let digits = "0123456789abcdef"
+    for i in 0u64..256 {
+        let .Some(x) = Small.from_raw(i) else { assert false; return }
+        let s: str = x.value.clone()
+        assert s.len() == 2 && s.byte(0) == digits.byte(i/16) && s.byte(1) == digits.byte(i%16)
+        assert x.pack().raw() == i && Small.from_raw(i+256) is .None
+    }
+    assert Large.packed_bits() == 64 && Large.domains().value.cardinality() is .None
+    assert !Large.domains().value.order_preserving()
+    assert Large.from_raw(1) is .Some(low) && low.value == "0000000100000000"
+    assert Large.from_raw(std.u64.MAX) is .Some(top) && top.value == "ffffffffffffffff" &&
+        top.pack().raw() == std.u64.MAX
+}
+
+type NonMaximum = str where self.len == 16 && std.enc.is_lower_hex(self) && self != "ffffffffffffffff"
+type NonZero = str where self.len == 16 && std.enc.is_lower_hex(self) && self != "0000000000000000"
+
+@refine.BitPacked(exact)
+@derive(refine.BitPacked)
+struct Cross {
+    active: bool,
+    @refine.BitPacked(niche)
+    key: Option<NonMaximum>,
+}
+@derive(refine.PackedWord)
+struct Whole {
+    @refine.BitPacked(niche)
+    key: Option<NonZero>,
+}
+
+test "optional hexadecimal markers at both 64-bit endpoints preserve all neighbouring bits" {
+    let d = Cross.domains().key
+    assert Cross.packed_bits() == 65 && d.offset == 1 && d.width == 64
+    assert d.cardinality() is .Some(n) && n == std.u64.MAX
+    assert d.storage_cardinality() is .None && d.dense_codes() && d.unused_codes() == 0
+    let raw = Cross { active: false, key: .None }.pack().raw()
+    assert raw[0] == 254 && raw[8] == 1
+    for i in 1u64..8 { assert raw[i] == 255 }
+    assert Cross.from_raw(raw) is .Some(x) && !x.active && x.key is .None
+    raw[0] = 255
+    assert Cross.from_raw(raw) is .Some(y) && y.active && y.key is .None
+    raw[0] = 253
+    assert Cross.from_raw(raw) is .Some(z) && z.active && z.key is .Some(key) && key == "fffffffeffffffff"
+    raw[8] = 3
+    assert Cross.from_raw(raw) is .None
+    assert Whole.packed_bits() == 64 && Whole.niche() is .None
+    assert Whole { key: .None }.pack().raw() == 0
+    assert Whole.from_raw(0) is .Some(empty) && empty.key is .None
+    let .Some(row) = Whole.from_raw(std.u64.MAX) else { assert false; return }
+    assert row.key is .Some(value) && value == "ffffffffffffffff"
+    assert refine.Word.encode<Whole>(row) == std.u64.MAX
+}

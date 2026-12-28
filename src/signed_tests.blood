@@ -1,0 +1,29 @@
+namespace refine_tests
+
+type Temp = i16 where self >= -40 && self < 60
+type Offset = i8 where self == -5 || self == 0 || self == 12
+type Altitude = i32 where self >= -1000 && self <= 1000
+type Nonzero = i64 where self != 0
+
+@derive(Copy, refine.BitPacked)
+struct Weather { temp: Temp, offset: Offset, altitude: Altitude }
+@derive(Copy, refine.BitPacked)
+struct SignedID { @refine.BitPacked(niche) id: Option<Nonzero> }
+
+test "signed thresholds straddle zero" {
+    let row = Weather { temp: Temp(-40), offset: Offset(-5), altitude: Altitude(-1000) }
+    assert row.pack().raw() == 0
+    assert row.pack().unpack() is .Some(x) && x.temp == -40 && x.offset == -5 && x.altitude == -1000
+    assert Weather.domains().temp.signed_bounds() is .Some(pair) && pair.0 == -40 && pair.1 == 59
+    assert Weather.from_raw(100) is .None
+}
+
+test "signed endpoints and excluded zero consume all u64 codes" {
+    for word in [0u64, 9223372036854775806u64, 9223372036854775807u64, std.u64.MAX-1, std.u64.MAX] {
+        let .Some(v) = SignedID.from_raw(word) else { assert false; return }
+        assert v.pack().raw() == word
+    }
+    assert SignedID.from_raw(0) is .Some(a) && a.id is .Some(m) && m == std.i64.MIN
+    assert SignedID.from_raw(std.u64.MAX-1) is .Some(b) && b.id is .Some(n) && n == std.i64.MAX
+    assert SignedID.from_raw(std.u64.MAX) is .Some(c) && c.id is .None
+}

@@ -1,0 +1,36 @@
+namespace refine
+
+/// All bytes are ASCII, including the empty string and embedded zeros.
+pub fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) > 127 { return false } }
+    true
+}
+
+/// No leading or trailing ASCII whitespace. The empty string passes.
+pub fn is_trimmed(s: str) -> bool {
+    s.len() == 0 || (!std.text.is_ascii_space(s.byte(0)) && !std.text.is_ascii_space(s.byte(s.len()-1)))
+}
+
+/// Case-sensitive literal search. An empty needle occurs in every string.
+pub fn contains(s: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > s.len() { return false }
+    for i in 0..(s.len()-needle.len()+1) {
+        if str.matches_at(s,i,needle) { return true }
+    }
+    false
+}
+
+/// Non-overlapping literal matches, left to right. Empty needles count as zero.
+pub fn count_occurrences(s: str, needle: str) -> u64 {
+    if needle.len() == 0 || needle.len() > s.len() { return 0 }
+    let next = 0u64
+    let total = 0u64
+    for i in 0..(s.len()-needle.len()+1) {
+        if i >= next && str.matches_at(s,i,needle) {
+            next = i+needle.len()
+            total += 1
+        }
+    }
+    total
+}

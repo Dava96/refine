@@ -1,0 +1,86 @@
+namespace decimal_fast_tests
+
+type SKU = str where self != "P37-X"
+@derive(refine.PackedWord)
+struct Item {
+    valid: bool,
+    @refine.BitPacked(pattern: "P[0-9]{2}-X", niche)
+    label: Option<SKU>,
+    flagged: bool,
+}
+
+type Text = str where self.len() >= 0
+@refine.BitPacked(exact)
+@derive(refine.BitPacked)
+struct Hundred {
+    high: bool,
+    @refine.BitPacked(pattern: "[0-9]{2}")
+    code: Text,
+}
+
+// Extra rules are checked on decoding. A spelling excluded by the rule may
+// still fit the decimal grammar. The absence slot belongs to Option only.
+test "decimal ranking preserves surrounding bits exact bytes and explicit exclusions" {
+    assert Item.packed_bits() == 9
+    let absent = Item { valid: true, label: .None, flagged: true }
+    assert absent.pack().raw() == 1+37*2+256
+    for raw in 0u64..1024 {
+        if Item.from_raw(raw) is .Some(item) {
+            assert raw < 512 && (raw/2)%128 < 100
+            assert (item.label is .None) == ((raw/2)%128 == 37)
+            assert item.valid == (raw%2 == 1) && item.flagged == (raw >= 256)
+            assert item.try_pack() is .Some(p) && p.raw() == raw
+            assert refine.Word.encode<Item>(item) == raw
+        } else { assert raw >= 512 || (raw/2)%128 >= 100 }
+    }
+    for raw in 0u64..256 {
+        let bytes: [u8;1] = [raw.to_u8()]
+        if Hundred.from_raw(bytes) is .Some(h) {
+            assert raw < 200 && h.high == (raw%2 == 1)
+            assert h.pack().raw()[0] == raw.to_u8()
+        } else { assert raw >= 200 }
+    }
+    for s in ["","P7-X","P007-X","p07-X","P0:-X","P/7-X","P07-x","Pé-X"] {
+        let invalid = Item { valid: true, label: .Some(SKU(s.clone())), flagged: true }
+        assert invalid.try_pack() is .None && !refine.Word.accepts<Item>(invalid)
+    }
+}
+
+@derive(refine.BitPacked)
+struct Multiple {
+    @refine.BitPacked(pattern: "[0-9]{2}Z[0-9]")
+    code: Text,
+}
+
+test "decimal ranking matches interpreter across widths and rejects invalid bytes" {
+    let nines = ""
+    let value = 0u64
+    for width in 1u64..20 {
+        nines.push_byte(57)
+        value = value*10+9
+        let plan = "P"
+        plan.push_byte(width.to_u8() & 127)
+        plan.push_byte(88)
+        let full = "P".concat(nines).concat("X")
+        assert refine.decimal_rank(full,plan,1) is .Some(x) && x == value
+        assert refine.plan_try_encode(full,plan) is .Some(x) && x == value
+        for k in 0..width {
+            let s = "P"
+            for j in 0..width { s.push_byte(if j == k { 58 } else { 57 }) }
+            s.push_byte(88)
+            assert refine.decimal_rank(s,plan,1) is .None
+        }
+    }
+    for i in 0u64..128 {
+        let plan = ""
+        plan.push_byte(1)
+        let s = ""
+        s.push_byte(i.to_u8() & 127)
+        assert (refine.decimal_rank(s,plan,0) is .Some(_)) == (i >= 48 && i <= 57)
+    }
+    assert refine.decimal_rank("","",std.u64.MAX) is .None
+    assert refine.decimal_rank("123","INVALID",0) is .None
+    // Multiple groups must keep separate bit widths and low group first.
+    let row = Multiple { code: Text("04Z7") }
+    assert row.pack().raw() == 4+7*128
+}

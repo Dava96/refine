@@ -1,0 +1,50 @@
+namespace refine
+
+priv fn bulk_check(rows: Dense, expected: Dense) {
+    assert rows.bits() == expected.bits() && rows.len() == expected.len()
+    assert rows.words().len() == expected.words().len()
+    for i in 0u64..rows.words().len() { assert rows.words()[i] == expected.words()[i] }
+}
+
+test "bulk constructors agree with scalar pushes across all widths and partial tails" {
+    let mask = 0u64
+    for width in 0u64..65 {
+        for n in [0u64,1,2,3,31,63,64,65,127,130] {
+            let expected = Dense.new(width,n)
+            let seed = (width*7919+n+1)&mask
+            let generated = Dense.generate(width,n) { i => ((i+seed)*31337)&mask }
+            let .Some(batch) = generated else { assert false; return }
+            for i in 0u64..n { assert expected.push(((i+seed)*31337)&mask) }
+            bulk_check(batch,expected)
+            for value in [0u64,mask,seed,mask^seed] {
+                let .Some(repeated) = Dense.repeat(width,n,value) else { assert false; return }
+                expected.clear()
+                for i in 0u64..n { assert expected.push(value) }
+                bulk_check(repeated,expected)
+                assert repeated.push(0) && expected.push(0)
+                bulk_check(repeated,expected)
+            }
+        }
+        mask = (mask << 1) | 1
+    }
+}
+
+test "bulk construction rejects invalid inputs before exposing storage" {
+    let too_wide = Dense.generate(65,0) { _ => 0u64 }
+    let too_many = Dense.generate(64,std.u64.MAX) { _ => 0u64 }
+    assert too_wide is .None && too_many is .None
+    assert Dense.repeat(65,0,0) is .None && Dense.repeat(64,std.u64.MAX,0) is .None
+    assert Dense.repeat(5,0,32) is .None && Dense.repeat(0,1,1) is .None
+    let .Some(zeros) = Dense.repeat(0,std.u64.MAX,0) else { assert false; return }
+    assert zeros.len() == std.u64.MAX && zeros.words().len() == 0 && !zeros.push(0)
+    for width in 0u64..64 {
+        let invalid = 1u64 << width
+        for bad in [0u64,1,64,127] {
+            let result = Dense.generate(width,128) { i =>
+                assert i <= bad
+                if i == bad { invalid } else { 0u64 }
+            }
+            assert result is .None
+        }
+    }
+}

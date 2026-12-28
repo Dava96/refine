@@ -1,0 +1,111 @@
+namespace refine
+
+/// Information about a field before and after applying the optional policy.
+/// last is the largest dense ordinal, so a complete u64 domain fits too.
+pub struct Domain {
+    low: u64, high: u64, last: u64, bits: u64, niches: u64,
+    offset: u64, width: u64, strategy: str, bias: u64,
+    optional: bool = false, ordered: bool = false, contiguous: bool = false,
+}
+
+/// None denotes exactly 2^64 values.
+pub fn Domain.cardinality(d: Domain) -> Option<u64> {
+    if d.last == std.u64.MAX { .None } else { .Some(d.last + 1) }
+}
+
+@derive(Copy)
+struct CodeSpace { bits: u64, mask: u64 }
+
+fn space(last: u64) -> CodeSpace {
+    let mask = 0u64
+    let bits = 0u64
+    while mask < last {
+        mask = (mask << 1) | 1
+        bits += 1
+    }
+    CodeSpace { bits, mask }
+}
+
+fn describe(mut b: std.meta.Builder, domain: std.meta.Def, low: u64, high: u64,
+    last: u64, offset: u64, width: u64, strategy: str, bias: u64, maybe: bool) -> std.meta.Expr {
+    let payload = space(last)
+    let d = Domain { low, high, last, bits: payload.bits, niches: payload.mask-last,
+        offset, width, strategy: strategy.clone(), bias, optional: maybe,
+        ordered: !maybe && strategy != "enum",
+        contiguous: !maybe || width == payload.bits || last == payload.mask }
+    emit_domain(mut b,domain,d)
+}
+
+fn emit_domain(mut b: std.meta.Builder, domain: std.meta.Def, d: Domain) -> std.meta.Expr {
+    let fields: Vec<std.meta.FieldInit> = [
+        std.meta.FieldInit { name: "bias", value: std.meta.u64_lit(mut b,d.bias) },
+        std.meta.FieldInit { name: "low", value: std.meta.u64_lit(mut b,d.low) },
+        std.meta.FieldInit { name: "high", value: std.meta.u64_lit(mut b,d.high) },
+        std.meta.FieldInit { name: "last", value: std.meta.u64_lit(mut b,d.last) },
+        std.meta.FieldInit { name: "bits", value: std.meta.u64_lit(mut b,d.bits) },
+        std.meta.FieldInit { name: "niches", value: std.meta.u64_lit(mut b,d.niches) },
+        std.meta.FieldInit { name: "offset", value: std.meta.u64_lit(mut b,d.offset) },
+        std.meta.FieldInit { name: "width", value: std.meta.u64_lit(mut b,d.width) },
+        std.meta.FieldInit { name: "strategy", value: std.meta.str_lit(mut b,d.strategy) },
+        std.meta.FieldInit { name: "optional", value: std.meta.bool_lit(mut b,d.optional) },
+        std.meta.FieldInit { name: "ordered", value: std.meta.bool_lit(mut b,d.ordered) },
+        std.meta.FieldInit { name: "contiguous", value: std.meta.bool_lit(mut b,d.contiguous) },
+    ]
+    init(mut b,domain,move fields)
+}
+
+fn strategy(e: Encoding) -> str {
+    if e.last == 0 { "constant" }
+    else if e.choices.len() != 0 { "ordinal" }
+    else if e.excluded is .Some(_) { "exclude" }
+    else if e.step != 1 { "stride" }
+    else { "range" }
+}
+
+// Each arm is emitted at compile time. No vectors or rule parsing on the hot path.
+fn ordinal_of(mut b: std.meta.Builder, e: Encoding, x: std.meta.Expr) -> std.meta.Expr {
+    let low = std.meta.u64_lit(mut b,e.low)
+    if e.choices.len() != 0 {
+        let result = quote { 0u64 }
+        for i in 1..e.choices.len() {
+            let n = std.meta.u64_lit(mut b,e.choices[i])
+            let index = std.meta.u64_lit(mut b,i)
+            result = quote { if $x == $n { $index } else { $result } }
+        }
+        return result
+    }
+    if e.excluded is .Some(hole) {
+        let skip = std.meta.u64_lit(mut b,hole)
+        return quote { if $x > $skip { ($x - $low) - 1u64 } else { $x - $low } }
+    }
+    if e.step == 1 { return quote { $x - $low } }
+    let step = std.meta.u64_lit(mut b,e.step)
+    quote { ($x - $low) / $step }
+}
+
+fn value_of(mut b: std.meta.Builder, e: Encoding, code: std.meta.Expr) -> std.meta.Expr {
+    let low = std.meta.u64_lit(mut b,e.low)
+    if e.choices.len() != 0 {
+        let result = low
+        for i in 1..e.choices.len() {
+            let n = std.meta.u64_lit(mut b,e.choices[i])
+            let index = std.meta.u64_lit(mut b,i)
+            result = quote { if $code == $index { $n } else { $result } }
+        }
+        return result
+    }
+    if e.excluded is .Some(hole) {
+        let skip = std.meta.u64_lit(mut b,hole - e.low)
+        return quote { if $code >= $skip { $code + $low + 1u64 } else { $code + $low } }
+    }
+    if e.step == 1 { return quote { $code + $low } }
+    let step = std.meta.u64_lit(mut b,e.step)
+    quote { ($code * $step) + $low }
+}
+
+/// Signed limits in their original coordinates. Unsigned fields return None.
+pub fn Domain.signed_bounds(d: Domain) -> Option<(i64,i64)> {
+    if d.bias == 0 { return .None }
+    if d.bias == 9223372036854775808u64 { return .Some((ni64(d.low),ni64(d.high))) }
+    .Some((d.low.to_i64() - d.bias.to_i64(),d.high.to_i64() - d.bias.to_i64()))
+}

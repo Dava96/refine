@@ -1,0 +1,42 @@
+namespace refine_tests
+
+type Even = u8 where self % 2 == 0
+type Ten = u8 where self % 10 == 0
+type Priority = u8 where self == 10 || self == 1 || self == 5
+type Port = u16 where self > 0
+type Percentage = u8 where self <= 100
+type NoSeven = u8 where self != 7
+type Answer = u8 where self == 42
+
+@derive(Copy, refine.BitPacked)
+struct Facts { month: Month, percentage: Percentage, port: Port, value: Even, priority: Priority, answer: Answer }
+
+@derive(Copy, refine.BitPacked)
+struct Cycle { value: Even, ten: Ten, priority: Priority, other: NoSeven }
+
+test "domain queries describe payloads before optional storage" {
+    let d = Facts.domains()
+    assert d.month.bits == 4 && d.month.niches == 4
+    assert d.percentage.bits == 7 && d.percentage.niches == 27
+    assert d.port.bits == 16 && d.port.niches == 1 && d.port.low == 1 && d.port.high == 65535
+    assert d.value.bits == 7 && d.value.niches == 0 && d.value.strategy == "stride"
+    assert d.priority.bits == 2 && d.priority.niches == 1 && d.priority.strategy == "ordinal"
+    assert d.answer.bits == 0 && d.answer.cardinality() is .Some(n) && n == 1
+    assert Edge.domains().word.cardinality() is .None
+    let row = Facts { month: 12, percentage: 100, port: 65535, value: Even(254), priority: Priority(5), answer: Answer(42) }
+    assert row.pack().unpack() is .Some(v) && v.answer == 42 && v.value == 254 && v.priority == 5
+}
+
+test "independent raw oracle covers all ordinals and rejected codes" {
+    for i in 0u64..256 {
+        let raw = (i % 128) | ((i % 26) << 7) | ((i % 3) << 12) | (i << 14)
+        if Cycle.from_raw(raw) is .Some(x) {
+            assert i < 255 && x.pack().raw() == raw
+            assert x.value.to_u64() == (i % 128) * 2 && x.ten.to_u64() == (i % 26) * 10
+            assert x.other.to_u64() == (if i < 7 { i } else { i + 1 })
+            assert x.priority == (if i % 3 == 0 { 1u8 } else if i % 3 == 1 { 5u8 } else { 10u8 })
+        } else { assert i == 255 }
+    }
+    assert Cycle.from_raw(26 << 7) is .None && Cycle.from_raw(3 << 12) is .None
+    assert Cycle.from_raw(std.u64.MAX) is .None
+}

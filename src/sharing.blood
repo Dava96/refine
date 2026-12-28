@@ -1,0 +1,26 @@
+namespace refine
+
+// Scoped to one builder. Share the compiled program and its expression, never
+// field offsets, valid-code tests, decoded values, or refinement predicates.
+struct PackingFormat { source: str, program: str, value: std.meta.Expr }
+
+fn packing_format(mut b: std.meta.Builder, s: std.meta.Schema, mut formats: Vec<PackingFormat>,
+    mut machines: Vec<std.meta.ListItem>, source: str) -> Option<PackingFormat> fails { std.meta.Refused } {
+    for known in formats {
+        if known.source == source { return .Some(known.clone()) }
+    }
+    let .Some(program) = pattern_compile(source) else { return .None }
+    let literal = std.meta.str_lit(mut b,program)
+    let value = literal
+    if is_machine(program) {
+        // Item zero is Packed, item one is the validated pattern array.
+        let table = std.meta.push_expr(mut b,std.meta.ExprNode.Def { target: std.meta.emitted_def(1) })
+        let index = std.meta.u64_lit(mut b,machines.len())
+        value = std.meta.push_expr(mut b,std.meta.ExprNode.Index { base: table, index })
+        let parse = std.meta.declared_use(s,"refine.pattern_from_plan")?
+        machines.push(.Value { expr: quote { $parse($literal) } })
+    }
+    let format = PackingFormat { source: source.clone(), program: move program, value }
+    formats.push(format.clone())
+    .Some(move format)
+}

@@ -1,0 +1,73 @@
+namespace refine
+
+// All offsets are measured from the least significant bit. A zero-width
+// field may follow a full word, so never shift by its offset.
+@derive(Copy)
+struct Layout {
+    exact: bool = false,
+    width: u64 = 0,
+    niche: u64 = 0,
+    slots: u64 = 0,
+    stride: u64 = 0,
+}
+
+@derive(Copy)
+struct Placement { offset: u64, mask: u64 }
+
+// The first unused code and count are local to the field. Keep the largest
+// contiguous set, breaking ties in declaration order.
+fn place(mut plan: Layout, field: str, bits: u64, first: u64, unused: u64) -> u64 fails { std.meta.Refused } {
+    if !plan.exact && bits > 64 - plan.width {
+        fail std.meta.Refused { field: field.clone(), reason: "packed record exceeds 64 bits, use @refine.BitPacked(exact) on the struct" }
+    }
+    let offset = plan.width
+    if unused > plan.slots {
+        plan.niche = first
+        plan.slots = unused
+        plan.stride = offset
+    }
+    plan.width += bits
+    offset
+}
+
+fn place_range(mut plan: Layout, field: str, span: u64) -> Placement fails { std.meta.Refused } {
+    let payload = space(span)
+    let mask = payload.mask
+    let bits = payload.bits
+    let first = if span < mask { span + 1 } else { 0u64 }
+    let offset = place(mut plan,field,bits,first,mask - span)?
+    Placement { offset, mask }
+}
+
+fn place_text(mut plan: Layout, field: str, bytes: u64) -> u64 fails { std.meta.Refused } {
+    // F5..FF cannot start a UTF-8 suffix following a complete prefix.
+    place(mut plan,field,bytes * 8,245,if bytes == 0 { 0u64 } else { 11u64 })?
+}
+
+fn finish_layout(mut plan: Layout) -> u64 {
+    let width = plan.width
+    let capacity = if plan.exact && width > 0 { ((width + 7) / 8) * 8 } else if width <= 8 { 8u64 } else if width <= 16 { 16u64 } else if width <= 32 { 32u64 } else { 64u64 }
+    // Prefer high bits to disallowed field values when the word has padding.
+    if width < capacity {
+        plan.niche = 1u64
+        plan.stride = width
+        plan.slots = std.u64.MAX >> (64 - (capacity - width))
+    }
+    capacity
+}
+
+// Default absence sets a separate high bit and clears the payload.
+// An explicit niche must fit the original width, even after a rule changes.
+fn absence_code(field: str, span: u64, niche: bool) -> u64 fails { std.meta.Refused } {
+    let mask = space(span).mask
+    if niche {
+        if span == mask {
+            fail std.meta.Refused { field: field.clone(), reason: "no unused payload code, remove niche to use a presence bit" }
+        }
+        return span + 1
+    }
+    if mask == std.u64.MAX {
+        fail std.meta.Refused { field: field.clone(), reason: "optional payload plus presence bit exceeds 64 bits" }
+    }
+    mask + 1
+}

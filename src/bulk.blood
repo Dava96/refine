@@ -1,0 +1,57 @@
+namespace refine
+
+/// Build from checked raw codes in index order, stopping at the first
+/// out-of-width value. Validate the width and storage size before calling
+/// the generator. As with push, semantic validation belongs to the schema.
+pub fn Dense.generate(width: u64, n: u64, code: |u64| -> u64) -> Option<Dense> {
+    let .Some(rows) = Dense.try_new(width,n) else { return .None }
+    let word = 0u64
+    let bound = rows.mask
+    let shift = 0u64
+    for i in 0u64..n {
+        let x = code(i)
+        if x > bound { return .None }
+        word |= x << shift
+        let end = shift + width
+        if end >= 64 {
+            rows.data.push(word)
+            word = if end == 64 { 0u64 } else { x >> (64-shift) }
+        }
+        shift = end & 63
+    }
+    if shift != 0 { rows.data.push(word) }
+    rows.n = n
+    .Some(move rows)
+}
+
+/// Repeat one raw code. Reject invalid widths and codes even at length zero.
+/// This checks storage width only, just like Dense.push.
+pub fn Dense.repeat(width: u64, n: u64, code: u64) -> Option<Dense> {
+    if width > 64 || (width < 64 && (code >> width) != 0) { return .None }
+    let .Some(rows) = Dense.try_new(width,n) else { return .None }
+    let count = dense_words(n,width)
+    if count != 0 {
+        // Fill one word with the periodic bit pattern by doubling.
+        let word = code
+        let step = width
+        while step < 64 {
+            word |= word << step
+            step *= 2
+        }
+        let advance = 64 % width
+        if advance == 0 || code == 0 {
+            for i in 0u64..(count-1) { rows.data.push(word) }
+        } else {
+            // Both overlapping copies have the same phase modulo width.
+            for i in 0u64..(count-1) {
+                rows.data.push(word)
+                word = (word >> advance) | (word << (width-advance))
+            }
+        }
+        let used = (n%64)*width%64
+        if used != 0 { word &= (1u64 << used)-1 }
+        rows.data.push(word)
+    }
+    rows.n = n
+    .Some(move rows)
+}

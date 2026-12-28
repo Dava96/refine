@@ -1,0 +1,46 @@
+namespace refine
+
+test "never infer an incomplete or overlapping affix rule" {
+    let a = r#"std.text.starts_with(self, "ab")"#
+    let b = r#"std.text.ends_with(self, "bc")"#
+    assert affixes(a.concat(" && ").concat(b)) is .None
+    assert affixes(a.concat(" || ").concat(b)) is .None
+    assert affixes(b.concat(" && ").concat(b)) is .None
+    assert affixes(b.concat(" && ")) is .None
+    assert affixes(b.concat(" && allowed(self)")) is .None
+    assert affixes("std.text.ends_with(self, FORMAT)") is .None
+    assert affixes(r#"std.text.ends_with(self, "")"#) is .None
+    assert affixes(r#"std.text.ends_with(other, ".blood")"#) is .None
+    assert affixes(r#"std.text.ends_with(self, "\n")"#) is .None
+}
+
+test "alternative groups preserve boolean precedence and check every cross-end overlap" {
+    let a = r#"std.text.starts_with(self, "aa")"#
+    let b = r#"std.text.starts_with(self, "b")"#
+    let y = r#"std.text.ends_with(self, "yy")"#
+    let z = r#"std.text.ends_with(self, "bz")"#
+    let starts = a.concat(" || ").concat(b)
+    let ends = y.concat(" || ").concat(z)
+    assert affixes(starts.concat(" && ").concat(y)) is .None
+    assert affixes(a.concat(" && ").concat(ends)) is .None
+    assert affixes("(".concat(starts).concat(") && (").concat(ends).concat(")")) is .None
+    assert affixes(a.concat(" && (").concat(ends).concat(")")) is .Some(_)
+    assert affixes(y.concat(" && (").concat(starts).concat(")")) is .Some(_)
+    assert affixes(a.concat(" || ")) is .None
+    assert affixes("(".concat(a)) is .None
+    assert affixes(a.concat(")")) is .None
+    let many = a.clone()
+    for i in 0u64..31 { many.push(" || "); many.push(a) }
+    assert affixes(many) is .Some(parts) && parts.prefixes.len() == 1
+    many.push(" || ")
+    many.push(a)
+    assert affixes(many) is .None
+}
+
+test "only a paired backslash is an inferred escape" {
+    assert affixes(r#"std.text.starts_with(self, "C:\\new\\")"#) is .Some(p) && p.prefixes[0] == "C:\\new\\"
+    assert affixes(r#"std.text.starts_with(self, "C:\new\\")"#) is .None
+    assert affixes(r#"std.text.starts_with(self, "C:\")"#) is .None
+    assert affixes(r#"std.text.starts_with(self, "C:\\""#) is .None
+    assert affixes(r#"std.text.starts_with(self, "C:\\") && std.text.ends_with(self, "\\x")"#) is .None
+}

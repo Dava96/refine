@@ -1,0 +1,102 @@
+namespace affix_contract_tests
+type Exact = str where (str.starts_with(self,"A") || str.starts_with(self,"ABC") || str.starts_with(self,"A")) && str.len(self)==7 && (str.ends_with(self,"Q") || str.ends_with(self,"KQ"))
+@derive(refine.Affixed)
+struct Mixed { s: Exact }
+type Zero = str where self.len == 4 && str.starts_with(self,"AX") && str.ends_with(self,"XY")
+@derive(refine.Affixed)
+struct Same { s: Zero }
+type Max = str where str.ends_with(self,".t") && str.len(self)==10
+@derive(refine.Affixed)
+struct Edge { s: Max }
+type Fits = str where str.len(self)<=5 && (str.starts_with(self,"AB") || str.starts_with(self,"ABCD"))
+@derive(refine.Affixed)
+struct Short { s: Fits }
+type Over = str where str.len(self)<=6 && str.starts_with(self,"AB")
+@derive(refine.Affixed)
+struct Offset { s: Over }
+type More = str where str.len(self)==9 && (str.ends_with(self,"A") || str.ends_with(self,"Z"))
+@derive(refine.Affixed)
+struct Extra { s: More }
+
+test "strict exact validation, longest and atomicity" {
+    let p = Mixed.pool()
+    assert p.packed_bits() is .Some(w) && w == 42
+    assert p.selector_bits() == 2
+    let parts:Vec<str> = ["A12345Q","ABCéKQ","A😀xQ","ABC\0xKQ","A0000KQ","A11111Q"]
+    for i in 0u64..129 {
+        let a = parts[i%6]
+        assert Mixed.from_text(a.clone()) is .Some(_)
+        assert p.append(a)
+        let count = p.middle_bytes()
+        let size = p.payload_bytes()
+        assert !p.append(a.concat("Q")) && !p.append("C12345Q") && !p.append("AxxxxQ") && !p.append("A123456")
+        assert p.middle_bytes()==count && p.payload_bytes()==size && p.len()==i+1
+        if i==1 { assert count==7 }
+    }
+    for i in 0u64..129 { assert p.get(i) is .Some(s) && s == parts[i%6] }
+    assert p.get(129) is .None && p.get(std.u64.MAX) is .None
+    p.clear()
+    assert p.get(0) is .None && p.len()==0 && p.payload_bytes()==0 && p.middle_bytes()==0
+    assert p.append("A0000KQ") && p.get(0) is .Some(z) && z=="A0000KQ"
+}
+test "zero and full width" {
+    let zero = Same.pool()
+    assert zero.packed_bits() is .Some(w) && w==0
+    assert !zero.append("AXY") && !zero.append("AXXXY")
+    for i in 0u64..64 {
+        assert zero.append("AXXY") && zero.len()==i+1
+        assert zero.get(i) is .Some(s) && s=="AXXY"
+    }
+    assert zero.payload_bytes()==0
+    zero.clear()
+    assert zero.get(0) is .None
+    let wide = Edge.pool()
+    assert wide.packed_bits() is .Some(bits) && bits==64
+    for key in ["😀😀.t","12345678.t","123456é.t","\0\0\0\0\0\0\0\0.t"] {
+        assert wide.append(key)
+        assert wide.get(wide.len()-1) is .Some(value) && value == key
+    }
+    assert wide.payload_bytes()==32 && !wide.append("1234567.t")
+}
+test "bounded length zero, utf8 and fallback" {
+    let p = Short.pool()
+    assert p.packed_bits() is .Some(w) && w==27
+    for key in ["AB","AB猫","ABCD","ABCDE","ABC","AB\0","AB\0\0","AB\0\0\0","ABCD\0"] {
+        assert p.append(key)
+        assert p.get(p.len()-1) is .Some(got) && got==key
+    }
+    assert !p.append("ABCDEF") && !p.append("AB😀")
+    let q = Offset.pool()
+    assert q.packed_bits() is .None
+    assert q.append("AB😀") && !q.append("AB😀x") && !q.append("")
+    assert q.get(0) is .Some(s) && s=="AB😀"
+    let r = Extra.pool()
+    assert r.packed_bits() is .None
+    assert !r.append("A") && r.append("01234567A") && r.append("01234567Z")
+    assert r.get(1) is .Some(t) && t=="01234567Z"
+}
+type Long = str where str.len(self)==11 && str.starts_with(self,"PR")
+@derive(refine.Affixed)
+struct Nine { s: Long }
+type Different = str where (str.starts_with(self,"A") || str.starts_with(self,"ABCD")) && self.len == 11
+@derive(refine.Affixed)
+struct MixedFallback { s: Different }
+
+test "fixed stride with no selector and heterogeneous fallback" {
+    let p = Nine.pool()
+    assert p.packed_bits() is .None
+    for i in 0u64..129 {
+        let text = if i%2==0 { "PR123456789" } else { "PR😁猫é" }
+        assert p.append(text) && !p.append("PR12345678")
+        assert p.len()==i+1 && p.payload_bytes()==(i+1)*9
+        assert p.get(i) is .Some(s) && s==text
+    }
+    p.clear()
+    assert p.get(0) is .None && p.get(std.u64.MAX) is .None && p.payload_bytes()==0
+    let q = MixedFallback.pool()
+    assert q.packed_bits() is .None
+    assert q.append("ABCDEFGHIJK") && q.append("A1234567890")
+    assert q.get(0) is .Some(x) && x=="ABCDEFGHIJK"
+    assert q.get(1) is .Some(y) && y=="A1234567890"
+    assert q.middle_bytes()==17 && q.payload_bytes()==33
+}

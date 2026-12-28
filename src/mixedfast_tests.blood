@@ -1,0 +1,84 @@
+namespace fused_tests
+
+type Text = str where self.len() >= 0
+@derive(refine.BitPacked)
+struct Label {
+    @refine.BitPacked(pattern: "Q[A-Z][a-z]-[0-9]{2}[BDA]{2}x")
+    label: Text,
+}
+
+test "mixed group ranking uses the low group first and checks every byte" {
+    let label = Label { label: Text("QBb-27DBx") }
+    assert label.pack().raw() == 1 + 32 + 27*1024 + 7*131072
+    let s = "QBb-27DBx"
+    let .Some(plan) = refine.pattern_compile("Q[A-Z][a-z]-[0-9]{2}[BDA]{2}x") else { assert false; return }
+    for i in 0..s.len() {
+        for c in 0u64..128 {
+            let candidate = ""
+            for j in 0..s.len() {
+                let byte = if i == j { c.to_u8() } else { s.byte(j) }
+                candidate.push_byte(byte & 127)
+            }
+            let row = Label { label: Text(candidate.clone()) }
+            if refine.plan_try_encode(candidate,plan) is .Some(expected) {
+                assert row.try_pack() is .Some(p) && p.raw() == expected
+                assert Label.from_raw(expected) is .Some(restored) && restored.label == candidate
+            } else { assert row.try_pack() is .None }
+        }
+    }
+    for bad in ["","QBb-27DB","QBb-27DBxx","Qé-27DBx","QBb-27D猫"] {
+        let item = Label { label: Text(bad.clone()) }
+        assert item.try_pack() is .None
+    }
+}
+
+@derive(refine.PackedWord)
+struct Sparse {
+    @refine.BitPacked(pattern: "[08AZ]{2}:[B-D][0-9]")
+    key: Text,
+}
+
+test "sparse sets crossing byte 64 and contiguous class padding preserve every rank" {
+    let chars = "08AZ"
+    assert Sparse.packed_bits() == 10
+    for raw in 0u64..2048 {
+        let pair = raw & 15
+        let letter = (raw>>4) & 3
+        let digit = raw>>6
+        let logical = Sparse.from_raw(raw)
+        if letter == 3 || digit > 9 { assert logical is .None; continue }
+        let text = ""
+        text.push_byte(chars.byte(pair/4) & 127)
+        text.push_byte(chars.byte(pair%4) & 127)
+        text.push_byte(58)
+        text.push_byte((66+letter).to_u8() & 127)
+        text.push_byte((48+digit).to_u8() & 127)
+        let row = Sparse { key: Text(text.clone()) }
+        assert logical is .Some(v) && v.key == text
+        assert refine.Word.accepts<Sparse>(row) && refine.Word.encode<Sparse>(row) == raw
+        assert row.try_pack() is .Some(p) && p.raw() == raw
+    }
+}
+
+@derive(refine.BitPacked)
+struct Full {
+    @refine.BitPacked(pattern: "[0-9]{19}[X]!")
+    text: Text,
+}
+
+@derive(refine.BitPacked)
+struct Long {
+    @refine.BitPacked(pattern: "abcdefghijklmnop[A-Z]")
+    text: Text,
+}
+
+test "zero-bit groups after bit 64 and long fixed plan fallback are checked" {
+    let full = Full { text: Text("9999999999999999999X!") }
+    assert Full.packed_bits() == 64 && full.pack().raw() == 9999999999999999999u64
+    assert Full.from_raw(10000000000000000000u64) is .None
+    let bad = Full { text: Text("9999999999999999999Y!") }
+    assert bad.try_pack() is .None
+    let longer = Long { text: Text("abcdefghijklmnopZ") }
+    assert longer.pack().raw() == 25
+    assert Long.from_raw(25) is .Some(v) && v.text == "abcdefghijklmnopZ"
+}

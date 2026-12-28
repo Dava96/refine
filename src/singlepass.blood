@@ -1,0 +1,39 @@
+namespace refine
+
+// Only accept an already validated plan with one fixed decimal group.
+// Literal bytes contribute zero bits. A second group would require
+// independent rounding and a different bit order.
+priv fn decimal_group(plan: str) -> Option<u64> {
+    let position: Option<u64> = .None
+    for i in 0..plan.len() {
+        let op = plan.byte(i)
+        if op >= 32 && op <= 126 { continue }
+        if op == 0 || op > 19 || position is .Some(_) { return .None }
+        position = .Some(i)
+    }
+    position
+}
+
+/// Generated-code helper. The compiler supplies a validated program and
+/// the offset of its only decimal opcode. Reject all malformed arguments.
+@inline(always)
+pub fn decimal_rank(value: str, plan: str, at: u64) -> Option<u64> {
+    if at >= plan.len() || plan.len() > 128 { return .None }
+    let digits = plan.byte(at).to_u64()
+    if digits == 0 || digits > 19 || plan.len()-1+digits != value.len() || value.len() > 128 { return .None }
+    let rank = 0u64
+    for i in 0..at {
+        let c = plan.byte(i)
+        if c < 32 || c > 126 || c != value.byte(i) { return .None }
+    }
+    for i in at..(at+digits) {
+        let c = value.byte(i)
+        if c < 48 || c > 57 { return .None }
+        rank = rank*10 + (c-48).to_u64()
+    }
+    for i in (at+1)..plan.len() {
+        let c = plan.byte(i)
+        if c < 32 || c > 126 || c != value.byte(i-1+digits) { return .None }
+    }
+    .Some(rank)
+}

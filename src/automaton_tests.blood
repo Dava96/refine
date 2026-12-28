@@ -1,0 +1,42 @@
+namespace refine
+
+const MACHINE: Option<Pattern> = refine.pattern("(([A-B]|AC)?D|AC)[0-1]{1,2}")
+type TicketWord = str where refine.matches(self,MACHINE)
+@derive(refine.BitPacked)
+struct MachineTest {
+    @refine.BitPacked(pattern: "(([A-B]|AC)?D|AC)[0-1]{1,2}")
+    ticket: TicketWord,
+}
+
+test "nested field" {
+    let x = MachineTest {ticket: TicketWord("ACD01")}
+    assert x.pack().unpack() is .Some(y) && y.ticket == "ACD01"
+}
+
+test "lexical order and ambiguous transitions" {
+    let .Some(plan) = automaton_compile("(A|AB)(B|BB)?") else { assert false; return }
+    assert automaton_size(plan) is .Some(n) && n == 4
+    let values: Vec<str> = ["A","AB","ABB","ABBB"]
+    for j in 0..values.len() {
+        assert automaton_encode(values[j],plan) is .Some(n) && n == j
+        assert automaton_decode(j,plan) == values[j]
+        assert automaton_matches(values[j],plan)
+    }
+    assert automaton_decode(4,plan) == ""
+    assert automaton_encode("B",plan) is .None
+}
+
+test "copies optional branches and nested ranges" {
+    let .Some(plan) = automaton_compile("(A(B|C)?){1,3}[0-1]{1,2}") else { assert false; return }
+    assert automaton_size(plan) is .Some(n) && n == (3+9+27)*6
+    for j in 0u64..234 {
+        let s = automaton_decode(j,plan)
+        assert automaton_matches(s,plan) && automaton_encode(s,plan) is .Some(k) && k == j
+    }
+}
+
+test "reject malformed sources, empty languages, overflow and excess depth" {
+    let bad: Vec<str> = ["","a|","()","(x","x)","(a|)","X{0}","(?x)","x??","a++","x*","(abc)?",
+        "(a|b){10,1}","[A-Z]{19}","[A-Z]{1,2}[0-9]{19}","(abcd){16}","(((((((((((((a)))))))))))))"]
+    for s in bad { assert automaton_compile(s) is .None }
+}

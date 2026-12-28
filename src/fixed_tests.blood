@@ -1,0 +1,69 @@
+namespace fixed_tests
+
+type Four = str where self.len == 4
+type File = str where str.ends_with(self,".blood") && str.len(self) == 10
+type Path = str where str.starts_with(self,"src/") && self.len == 14 && str.ends_with(self,".blood")
+type Separator = str where str.matches_at(self,1,"-") && self.len == 3
+type Blank = str where self.len == 0
+type Known = str where self.len == 3 && str.starts_with(self,"ab") && str.ends_with(self,"bc")
+
+@derive(refine.PackedWord)
+struct Module { name: File }
+
+@derive(refine.BitPacked)
+struct Entry { path: Path, code: Four, blank: Blank, known: Known }
+
+@derive(refine.BitPacked)
+struct Pair { label: Separator }
+
+@refine.BitPacked(exact)
+@derive(refine.BitPacked)
+struct Cross { enabled: bool, code: Four, path: Path }
+
+@derive(refine.BitPacked)
+struct Manual {
+    @refine.BitPacked(pattern: "[0-9]{4}")
+    code: Four,
+}
+
+test "known affixes omit bytes and merge consistent overlaps including zero-width fields" {
+    assert Module.packed_bits() == 32 && Entry.packed_bits() == 64
+    assert Entry.domains().blank.width == 0 && Entry.domains().known.width == 0
+    let m = Module { name: File("main.blood") }
+    assert refine.Word.accepts<Module>(m)
+    assert refine.Word.encode<Module>(m) == 1852399981
+    assert refine.Word.from_raw<Module>(1852399981) is .Some(x) && x.name == "main.blood"
+    assert Module.from_raw(4294967296) is .None
+    let parts: Vec<str> = ["main","éé","🦊","猫x","a\0bc"]
+    for s in parts {
+        let path = "src/".concat(s).concat(".blood")
+        let e = Entry { path: Path(path.clone()), code: Four(s.clone()), blank: Blank(""), known: Known("abc") }
+        assert e.pack().unpack() is .Some(v) && v.code == s && v.path == path && v.known == "abc" && v.blank == ""
+        let c = Cross { enabled: true, code: Four(s.clone()), path: Path(path.clone()) }
+        assert c.pack().unpack() is .Some(v) && v.enabled && v.code == s && v.path == path
+    }
+    assert Module.from_raw(255) is .None
+    assert Entry.from_raw(255) is .None
+    assert Entry.from_raw(255u64 << 32) is .None
+}
+
+test "internal ASCII constants break UTF-8 runs, preserving independent domain counts" {
+    assert Pair.packed_bits() == 16
+    assert Pair.domains().label.cardinality() is .Some(n) && n == 16384
+    let v = Pair { label: Separator("A-B") }
+    assert v.pack().raw() == 16961
+    assert Pair.from_raw(16961) is .Some(t) && t.label == "A-B"
+    // C3 A9 would be valid together, but cannot straddle the hyphen.
+    assert Pair.from_raw(43459) is .None
+    assert Pair.from_raw(32768) is .None
+    assert Pair.from_raw(65536) is .None
+    assert Pair.from_raw(0) is .Some(z) && z.label == "\0-\0"
+}
+
+test "explicit storage still wins over byte-length inference" {
+    assert Manual.packed_bits() == 14
+    let invalid = Manual { code: Four("abcd") }
+    assert invalid.try_pack() is .None
+    let v = Manual { code: Four("0042") }
+    assert v.pack().raw() == 42
+}

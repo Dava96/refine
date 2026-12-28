@@ -1,0 +1,59 @@
+namespace alphabet_fast_tests
+
+type SixtyFour = str where str.eq_ignore_ascii_case(self,"aaaabbbbccccddddeeeeffffgggghhhhiiiijjjjkkkkllllmmmmnnnnoooopppp")
+type OnlyPunctuation = str where str.eq_ignore_ascii_case(self,"?-1.")
+@derive(refine.PackedWord)
+struct Header { value: SixtyFour }
+@derive(refine.BitPacked)
+struct Exact { value: OnlyPunctuation }
+
+test "specialized alphabet validates all ASCII bytes and both split-word endpoints" {
+    let digits = "0123456789abcdef"
+    for c in 0u64..128 {
+        let s = ""
+        s.push_byte(c.to_u8() & 127)
+        let match_digit = refine.rank_hex(s,1)
+        if match_digit is .Some(n) {
+            assert n < 16 && digits.byte(n).to_u64() == c
+        } else { assert !digits.contains(s) }
+        let match_letter = refine.rank_ascii_case(s,"Q")
+        if match_letter is .Some(n) {
+            assert (n == 0 && c == 81) || (n == 1 && c == 113)
+        } else { assert c != 81 && c != 113 }
+        assert (refine.rank_ascii_case(s,"?") is .Some(_)) == (c == 63)
+    }
+    for n in 1u64..17 {
+        let top = std.u64.MAX >> (64-4*n)
+        for value in [0u64,1,top,top/3,top-1] {
+            let s = refine.unrank_hex(value,n)
+            assert s.len() == n && refine.rank_hex(s,n) is .Some(x) && x == value
+        }
+        if n < 16 { assert refine.unrank_hex(top+1,n) == "" }
+    }
+    assert refine.rank_hex("0123456789abcdef",16) is .Some(v) && v == 0x89abcdef01234567u64
+    assert refine.unrank_hex(0x89abcdef01234567u64,16) == "0123456789abcdef"
+    assert refine.rank_hex("é",2) is .None && refine.rank_hex("",0) is .None
+    assert refine.rank_hex("00000000000000000",17) is .None && refine.unrank_hex(0,17) == ""
+}
+
+test "specialized alphabet accepts zero and 64 case bits without masking code holes" {
+    assert Header.packed_bits() == 64 && Exact.packed_bits() == 0
+    assert Exact.from_raw(0) is .Some(e) && e.value == "?-1." && e.pack().raw() == 0
+    assert Exact.from_raw(1) is .None
+    for i in 0u64..64 {
+        let raw = 1u64 << i
+        let .Some(h) = Header.from_raw(raw) else { assert false; return }
+        let s: str = h.value.clone()
+        for j in 0u64..64 {
+            let upper = 65+j/4
+            let expected = if i == j { upper+32 } else { upper }
+            assert s.byte(j).to_u64() == expected
+        }
+        assert refine.Word.encode<Header>(h) == raw && h.pack().raw() == raw
+    }
+    assert refine.rank_ascii_case("_","?") is .None
+    assert refine.unrank_ascii_case(8,"GET") == ""
+    let long = "AAAA"
+    for i in 0u64..61 { long.push_byte(65) }
+    assert refine.unrank_ascii_case(0,long) == "" && refine.rank_ascii_case(long,long) is .None
+}

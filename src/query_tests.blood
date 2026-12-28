@@ -1,0 +1,35 @@
+namespace refine_tests
+
+test "dense scans visit every code in order across every word alignment" {
+    for width in 0u64..65 {
+        let stream = refine.Dense.new(width,0)
+        assert stream.count() { _ => true } == 0
+        let mask = if width == 0 { 0u64 } else { std.u64.MAX >> (64-width) }
+        let model: Vec<u64> = []
+        let expected = 0u64
+        for i in 0u64..129 {
+            let x = ((i * 7919) ^ (mask >> (i % 13))) & mask
+            assert stream.push(x)
+            model.push(x)
+            if x % 3 == 0 { expected += 1 }
+        }
+        let pos = 0u64
+        let actual = stream.count() { x =>
+            assert x == model[pos]
+            pos += 1
+            x % 3 == 0
+        }
+        assert pos == model.len() && actual == expected
+        stream.clear()
+        assert stream.count() { _ => true } == 0
+    }
+}
+
+test "trusted projection reads exact bytes across bit 64 and optional enum niches" {
+    let row = Big { flag: true, word: Whole(std.u64.MAX), month: 12 }
+    let p = row.pack().project_trusted()
+    assert p.flag && p.word == std.u64.MAX && p.month == 12
+    let rows: Vec<Pixel.Packed> = [Pixel { colour: .Green, tint: .None, visible: true }.pack(),
+        Pixel { colour: .Blue, tint: .Some(.Red), visible: true }.pack()]
+    assert Pixel.count_trusted(rows.view_of()) { x => x.tint is .None && x.colour is .Green } == 1
+}

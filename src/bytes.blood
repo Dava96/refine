@@ -1,0 +1,68 @@
+namespace refine
+
+// Write into a fresh, zeroed buffer. Adjacent fields can share a byte.
+pub fn put_bits(mut data: [u8], offset: u64, width: u64, value: u64) {
+    assert width <= 64 && offset <= std.u64.MAX - width
+    let used = 0u64
+    while used < width {
+        let at = offset + used
+        let shift = at % 8
+        let take = if width - used < 8 - shift { width - used } else { 8 - shift }
+        let mask = ((1u64 << take) - 1) << shift
+        let bits = ((value >> used) << shift) & mask
+        data[at/8] = ((data[at/8].to_u64() & ~mask) | bits).to_u8()
+        used += take
+    }
+}
+
+pub fn get_bits(data: [u8], offset: u64, width: u64) -> u64 {
+    assert width <= 64 && offset <= std.u64.MAX - width
+    let used = 0u64
+    let value = 0u64
+    while used < width {
+        let at = offset + used
+        let shift = at % 8
+        let take = if width - used < 8 - shift { width - used } else { 8 - shift }
+        let bits = (data[at/8].to_u64() >> shift) & ((1u64 << take) - 1)
+        value |= bits << used
+        used += take
+    }
+    value
+}
+
+struct Writer {
+    exact: bool, put: std.meta.Def, get: std.meta.Def,
+    word: std.meta.Expr, buffer: std.meta.Expr, writes: Vec<std.meta.Expr>,
+}
+
+fn append_code(mut b: std.meta.Builder, mut out: Writer, offset: u64, width: u64, x: std.meta.Expr) {
+    let shift = std.meta.u64_lit(mut b,if width == 0 { 0u64 } else { offset })
+    if out.exact {
+        let put = out.put
+        let buffer = out.buffer
+        let n = std.meta.u64_lit(mut b,width)
+        out.writes.push(quote { $put(mut $buffer,$shift,$n,$x) })
+    } else {
+        let prior = out.word
+        out.word = quote { $prior | ($x << $shift) }
+    }
+}
+
+fn extract_code(mut b: std.meta.Builder, out: Writer, raw: std.meta.Expr, offset: u64, width: u64) -> std.meta.Expr {
+    if width == 0 { return quote { 0u64 } }
+    let shift = std.meta.u64_lit(mut b,offset)
+    if out.exact {
+        let get = out.get
+        let n = std.meta.u64_lit(mut b,width)
+        return quote { $get($raw,$shift,$n) }
+    }
+    let mask = std.meta.u64_lit(mut b,std.u64.MAX >> (64 - width))
+    quote { ($raw >> $shift) & $mask }
+}
+
+fn build_bytes(mut b: std.meta.Builder, out: Writer, ty: std.meta.Ty, capacity: u64) -> std.meta.Expr {
+    let zero = std.meta.uint_lit(mut b,0)
+    let empty = std.meta.push_expr(mut b,std.meta.ExprNode.ArrayRepeat { len: (capacity / 8).to_u32(), value: zero })
+    let body = std.meta.block_tail(mut b,out.writes,out.buffer)
+    std.meta.let_expr(mut b,"buffer",ty,empty,body)
+}

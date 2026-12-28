@@ -1,0 +1,35 @@
+namespace refine_tests
+
+test "affix boundaries handle overlap, embedded zeros and repeated empty middles" {
+    let pool = refine.AffixPool.new("猫\0猫","猫\0猫")
+    assert !pool.append("猫\0猫\0猫")
+    assert !pool.append("猫\0猫猫\0")
+    assert !pool.append("猫\0猫猫\0水")
+    assert pool.len() == 0 && pool.payload_bytes() == 0
+    assert pool.append("猫\0猫猫\0猫")
+    assert pool.append("猫\0猫猫\0猫")
+    assert pool.append("猫\0猫🎲猫\0猫")
+    assert !pool.append("猫\0猫🎲猫\0水")
+    assert pool.append("猫\0猫猫\0猫")
+    assert pool.len() == 4 && pool.payload_bytes() == 20
+    for i in 0u64..4 {
+        let .Some(s) = pool.get(i) else { assert false; return }
+        if i == 2 { assert s == "猫\0猫🎲猫\0猫" } else { assert s == "猫\0猫猫\0猫" }
+    }
+}
+
+test "affix boundaries survive buffer growth and previous reads own their bytes" {
+    let pool = refine.AffixPool.new("a".concat("b"),"c".concat("d"))
+    let block = "0123456789abcdef"
+    let middle = block.concat(block).concat(block).concat(block).concat("!")
+    let value = "ab".concat(middle).concat("cd")
+    assert pool.append(value)
+    let .Some(saved) = pool.get(0) else { assert false; return }
+    for i in 0u64..1024 { assert pool.append(value) }
+    assert pool.middle_bytes() == 66625 && pool.payload_bytes() == 70725
+    assert pool.get(1024) is .Some(last) && last == saved
+    pool.clear()
+    assert pool.append("abcd")
+    assert saved == value && pool.get(0) is .Some(x) && x == "abcd"
+    assert pool.payload_bytes() == 4 && pool.get(1) is .None
+}

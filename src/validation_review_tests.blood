@@ -1,0 +1,168 @@
+namespace validation_review
+
+// Empty text satisfies the business type, but cannot be a successful
+// pattern decode. A raw word can come from outside the packer.
+type AnyText = str where self.len() >= 0
+
+@refine.BitPacked(exact)
+@derive(refine.BitPacked)
+struct Composite {
+    live: bool,
+    @refine.BitPacked(pattern: "(A|AA)(A|AA)")
+    key: AnyText,
+    @refine.BitPacked(pattern: "[0-2]")
+    zone: AnyText,
+    @refine.BitPacked(pattern: "OK")
+    tag: AnyText,
+}
+
+test "empty sentinels and nonzero padding fail even when the refinement permits empty strings" {
+    let keys: Vec<str> = ["AA","AAA","AAAA"]
+    let zones: Vec<str> = ["0","1","2"]
+    assert Composite.packed_bits() == 5
+    for raw in 0u64..256 {
+        let bits: [u8; 1] = [raw.to_u8()]
+        let forged = Composite.Packed { bits }
+        let key = (raw/2)%4
+        let zone = (raw/8)%4
+        let legal = raw < 32 && key < 3 && zone < 3
+        assert (forged.unpack() is .Some(_)) == legal
+        if Composite.from_raw(bits) is .Some(x) {
+            assert legal && x.key == keys[key] && x.zone == zones[zone] && x.tag == "OK"
+            assert x.live == (raw%2 == 1)
+            assert x.try_pack() is .Some(p) && p.raw()[0] == bits[0]
+        } else { assert !legal }
+    }
+}
+
+test "try_pack checks every text field including zero width literals" {
+    let a = Composite {live:true,key:AnyText(""),zone:AnyText("1"),tag:AnyText("OK")}
+    let b = Composite {live:true,key:AnyText("AAA"),zone:AnyText("3"),tag:AnyText("OK")}
+    let c = Composite {live:true,key:AnyText("AAA"),zone:AnyText("1"),tag:AnyText("NO")}
+    let d = Composite {live:true,key:AnyText("AAA"),zone:AnyText("1"),tag:AnyText("OK")}
+    assert a.try_pack() is .None && b.try_pack() is .None && c.try_pack() is .None
+    assert d.try_pack() is .Some(p) && p.raw()[0] == 11
+}
+
+// The named matcher and storage language each admit values that the other
+// rejects. Their intersection is the only set that can be round-tripped.
+const ALLOWED: Option<refine.Pattern> = refine.pattern("AA|AAA|OTHER")
+type Restricted = str where refine.matches(self,ALLOWED) && self != "AAA"
+
+@derive(refine.BitPacked)
+struct Partial {
+    @refine.BitPacked(pattern: "(A|AA)(A|AA)")
+    code: Restricted,
+}
+
+test "storage validity cannot stand in for a named predicate or business exclusion" {
+    let other = Partial { code: Restricted("OTHER") }
+    assert other.try_pack() is .None
+    assert Partial.from_raw(0) is .Some(x) && x.code == "AA" && x.pack().raw() == 0
+    for raw in 1u64..256 {
+        let word = Partial.Packed { bits: raw.to_u8() }
+        assert word.unpack() is .None && Partial.from_raw(raw) is .None
+    }
+    assert Partial.from_raw(std.u64.MAX) is .None
+}
+
+@derive(refine.BitPacked)
+struct Full {
+    @refine.BitPacked(pattern: "[01]{16}[01]{16}[01]{16}[01]{16}")
+    value: AnyText,
+}
+
+test "all ones is a legal rank for full width grouped fields" {
+    let ones = "1111111111111111111111111111111111111111111111111111111111111111"
+    let row = Full { value: AnyText(ones.clone()) }
+    assert row.try_pack() is .Some(p) && p.raw() == std.u64.MAX
+    assert Full.from_raw(std.u64.MAX) is .Some(x) && x.value == ones
+    let wrong = Full { value: AnyText(ones.concat("1")) }
+    assert wrong.try_pack() is .None
+}
+
+test "public string plan readers reject corrupt machines before touching offsets" {
+    let .Some(plan) = refine.pattern_compile("(A|AA)(A|AA)") else { assert false; return }
+    let prefix = ""
+    for i in 0..plan.len() {
+        assert refine.plan_width(prefix) is .None && refine.pattern_from_plan(prefix) is .None
+        assert !refine.plan_fits("AAA",prefix) && refine.plan_decode(1,prefix) == ""
+        prefix.push_byte(plan.byte(i) & 127)
+    }
+    assert refine.plan_encode("AAA",prefix) == 1 && refine.plan_decode(1,prefix) == "AAA"
+    let trailing = prefix.concat("!")
+    assert refine.plan_width(trailing) is .None && refine.pattern_from_plan(trailing) is .None
+    assert !refine.plan_fits("AAA",trailing) && refine.plan_decode(1,trailing) == ""
+}
+
+test "missing or malformed plans never acquire a valid zero code" {
+    let bad = refine.pattern("[A-Z]*")
+    assert bad is .None && !refine.matches("",bad)
+    assert refine.encode("A",bad) is .None && refine.decode(0,bad) is .None
+    assert refine.pattern_from_plan("") is .None
+    assert refine.pattern_from_plan("\0") is .None
+    let .Some(hex) = refine.pattern_compile("[0-9A-F]{2}") else { assert false; return }
+    let prefix = ""
+    for i in 0..hex.len() {
+        assert refine.pattern_from_plan(prefix) is .None
+        prefix.push_byte(hex.byte(i) & 127)
+    }
+    let literal = refine.pattern("OK")
+    assert refine.encode("OK",literal) is .Some(n) && n == 0
+    assert refine.encode("",literal) is .None && refine.decode(1,literal) is .None
+    assert refine.decode(0,literal) is .Some(ok) && ok == "OK"
+}
+
+const MIXED: Option<refine.Pattern> = refine.pattern("P(A|AA)(A|AA)-[0-2]")
+const WIDE: Option<refine.Pattern> = refine.pattern("[01]{16}[01]{16}[01]{16}[01]{16}")
+
+test "cached automata still check every value and rank" {
+    let words: Vec<str> = ["PAA-0","PAA-1","PAA-2","PAAA-0","PAAA-1","PAAA-2","PAAAA-0","PAAAA-1","PAAAA-2"]
+    let .Some(plan) = refine.pattern_compile("P(A|AA)(A|AA)-[0-2]") else { assert false; return }
+    let cached = refine.pattern_from_plan(plan)
+    for i in 0u64..16 {
+        if i < words.len() {
+            assert refine.encode(words[i],MIXED) is .Some(n) && n == i
+            assert refine.decode(i,MIXED) is .Some(a) && a == words[i]
+            assert refine.encode(words[i],cached) is .Some(k) && k == i
+            assert refine.decode(i,cached) is .Some(b) && b == words[i]
+        } else {
+            assert refine.decode(i,MIXED) is .None && refine.decode(i,cached) is .None
+        }
+    }
+    for s in ["","P","PAA","PAA-","PAA-3","PAAAA-22","PAAAAA-0","é"] {
+        assert !refine.matches(s,cached)
+        assert refine.encode(s,MIXED) is .None && refine.encode(s,cached) is .None
+    }
+    assert refine.decode(std.u64.MAX,cached) is .None
+}
+
+test "cached grouped plans preserve full width codes and reject holes" {
+    let .Some(s) = refine.decode(std.u64.MAX,WIDE) else { assert false; return }
+    assert s.len() == 64 && refine.encode(s,WIDE) is .Some(rank) && rank == std.u64.MAX
+    let .Some(bytes) = refine.pattern_compile("(EU-)?[0-9]{2}") else { assert false; return }
+    let p = refine.pattern_from_plan(bytes)
+    assert refine.encode("09",p) is .Some(n) && n == 19
+    assert refine.decode(18,p) is .Some(eu) && eu == "EU-09"
+    assert refine.decode(200,p) is .None && refine.encode("US-09",p) is .None
+}
+
+@derive(refine.BitPacked)
+struct Pair {
+    @refine.BitPacked(pattern: "(A|AA)(A|AA)")
+    left: AnyText,
+    @refine.BitPacked(pattern: "[0-2]")
+    middle: AnyText,
+    @refine.BitPacked(pattern: "X(B|C[01])")
+    right: AnyText,
+}
+
+test "separate cached automata retain field identity across grouped neighbours" {
+    let row = Pair { left:AnyText("AAA"), middle:AnyText("2"), right:AnyText("XC0") }
+    assert row.pack().raw() == 25
+    assert row.try_pack() is .Some(p) && p.raw() == 25
+    assert Pair.from_raw(25) is .Some(x) && x.left == "AAA" && x.middle == "2" && x.right == "XC0"
+    assert Pair.from_raw(27) is .None && Pair.from_raw(29) is .None && Pair.from_raw(57) is .None
+    let swapped = Pair { left:AnyText("XC0"), middle:AnyText("2"), right:AnyText("AAA") }
+    assert swapped.try_pack() is .None
+}

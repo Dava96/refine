@@ -1,0 +1,27 @@
+namespace refine_tests
+
+@refine.BitPacked(exact)
+@derive(Copy, refine.BitPacked)
+struct KeyBytes { key: Key }
+
+@refine.BitPacked(exact)
+@derive(Copy, refine.BitPacked)
+struct Big { flag: bool, word: Whole, month: Month }
+
+test "exact mode avoids rounding to the next machine word" {
+    let key = KeyBytes { key: 16777215 }
+    assert std.mem.size_of<KeyBytes.Packed>() == 3
+    assert key.pack().unpack() is .Some(k) && k.key == 16777215
+    assert KeyBytes.niche() is .None
+}
+
+test "unaligned u64 crosses a word boundary" {
+    let row = Big { flag: true, word: Whole(std.u64.MAX), month: 12 }
+    assert Big.packed_bits() == 69 && std.mem.size_of<Big.Packed>() == 9
+    let raw = row.pack().raw()
+    assert raw[8] == 23
+    assert Big.from_raw(raw) is .Some(v) && v.flag && v.word == std.u64.MAX && v.month == 12
+    assert Big.niche_at(6) is .Some(p) && p.unpack() is .None
+    raw[8] = 32
+    assert Big.from_raw(raw) is .None
+}

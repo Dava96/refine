@@ -1,0 +1,65 @@
+namespace refine
+
+test "normalize strict and reversed bounds and intersect repeated constraints" {
+    assert analyze("self < 80 && 20 < self && 50 >= self",255) is .Some(e)
+        && e.low == 21 && e.high == 50 && e.last == 29
+    assert analyze(" 10 > self && self > 6 && 8 <= self ",255) is .Some(e)
+        && e.low == 8 && e.high == 9 && e.last == 1
+    assert analyze("self == 7",255) is .Some(e) && e.low == 7 && e.last == 0
+    assert analyze("self >= 0",std.u64.MAX) is .Some(e) && e.last == std.u64.MAX
+}
+
+test "normalize sorted distinct choices and linear progressions" {
+    assert analyze("self == 5 || 2 == self || self == 5 || self == 1",255) is .Some(e)
+        && e.low == 1 && e.high == 5 && e.last == 2 && e.choices.len() == 3
+        && e.choices[0] == 1 && e.choices[1] == 2 && e.choices[2] == 5
+    assert analyze("self == 10 || self == 4 || self == 7",255) is .Some(e)
+        && e.low == 4 && e.high == 10 && e.last == 2 && e.step == 3 && e.choices.len() == 0
+    assert analyze("self == 8 || self == 8",255) is .Some(e) && e.last == 0 && e.step == 1
+    let choices: Vec<u64> = []
+    for i in 0u64..32 { assert insert_choice(mut choices,31 - i) }
+    assert insert_choice(mut choices,0) && !insert_choice(mut choices,32)
+    for i in 0u64..32 { assert choices[i] == i }
+}
+
+test "align both endpoints to a remainder without wrapping at u64 max" {
+    assert analyze("self >= 8 && self % 5 == 1 && self < 19",255) is .Some(e)
+        && e.low == 11 && e.high == 16 && e.last == 1 && e.step == 5
+    assert analyze("self % 5 == 4 && self >= 7",255) is .Some(e)
+        && e.low == 9 && e.high == 254 && e.last == 49
+    assert analyze("self % 18446744073709551615 == 0",std.u64.MAX) is .Some(e)
+        && e.low == 0 && e.high == std.u64.MAX && e.step == std.u64.MAX && e.last == 1
+    assert analyze("self >= 18446744073709551615 && self % 2 == 0",std.u64.MAX) is .None
+}
+
+test "only an interior exclusion costs a conditional" {
+    assert analyze("self != 0",255) is .Some(e) && e.low == 1 && e.last == 254 && e.excluded is .None
+    assert analyze("255 != self",255) is .Some(e) && e.high == 254 && e.last == 254 && e.excluded is .None
+    assert analyze("self != 3 && self >= 4",255) is .Some(e) && e.last == 251 && e.excluded is .None
+    assert analyze("self != 1",std.u64.MAX) is .Some(e)
+        && e.excluded is .Some(n) && n == 1 && e.last == std.u64.MAX - 1
+    assert analyze("self == 3 && self != 3",255) is .None
+}
+
+test "reject empty domains and overflowing literals" {
+    assert analyze("self > 255",255) is .None
+    assert analyze("0 > self",255) is .None
+    assert analyze("self <= 256",255) is .None
+    assert analyze("self < 2 && self >= 2",255) is .None
+    assert analyze("self % 0 == 0",255) is .None
+    assert analyze("self % 3 == 3",255) is .None
+    assert analyze("self == 18446744073709551616",std.u64.MAX) is .None
+    assert analyze("self > 18446744073709551615",std.u64.MAX) is .None
+}
+
+test "consume every term and refuse unsupported syntax" {
+    assert analyze("",255) is .None
+    assert analyze("self >= 2u8",255) is .None
+    assert analyze("self == 7 ||",255) is .None
+    assert analyze("self == 7 || self < 4",255) is .None
+    assert analyze("self <= 7 && self == 5 || self == 6",255) is .None
+    assert analyze("self == 7 || self == 5 && self <= 6",255) is .None
+    assert analyze("self != 2 && self != 3",255) is .None
+    assert analyze("self % 3 == 0 && self != 6",255) is .None
+    assert analyze("self % 1 == 0 && self % 2 == 1",255) is .None
+}

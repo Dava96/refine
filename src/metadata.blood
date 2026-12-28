@@ -1,0 +1,112 @@
+namespace refine
+
+/// Count the codes accepted by the storage format, including optional
+/// absence. An additional string refinement may reject more values.
+pub fn Domain.storage_cardinality(d: Domain) -> Option<u64> {
+    let last = d.last
+    if d.optional && last < std.u64.MAX { last += 1 }
+    if last == std.u64.MAX { .None } else { .Some(last+1) }
+}
+
+/// Number of field-local bit patterns excluded by the encoding.
+/// This is a count, not a range or a reservation of record-level markers.
+pub fn Domain.unused_codes(d: Domain) -> u64 {
+    let mask = if d.width == 0 { 0u64 } else { std.u64.MAX >> (64-d.width) }
+    let unused = mask-d.last
+    if d.optional { unused-1 } else { unused }
+}
+
+/// True certifies strict order on valid values of this field in isolation.
+pub fn Domain.order_preserving(d: Domain) -> bool { d.ordered }
+
+/// True certifies codes 0 through storage_cardinality()-1 with no holes.
+pub fn Domain.dense_codes(d: Domain) -> bool { d.contiguous }
+
+// Text metadata describes the storage language before an independent
+// business predicate. The ordinal bounds never imply raw code bounds.
+priv fn text_domain(last: u64, offset: u64, width: u64, ordered: bool,
+    contiguous: bool, strategy: str) -> Domain {
+    let payload = space(last)
+    Domain { low: 0, high: last, last, bits: payload.bits, niches: payload.mask-last,
+        offset, width, strategy: strategy.clone(), bias: 0, ordered, contiguous }
+}
+
+// Fixed UTF-8 suffix after a complete prefix. Count canonical scalar sequences
+// by the length of the first scalar (exclude surrogates and overlong forms).
+priv fn utf8_count(bytes: u64) -> u64 {
+    let counts: [u64; 9] = [0; 9]
+    counts[0] = 1
+    for n in 1u64..(bytes+1) {
+        counts[n] = 128*counts[n-1]
+        if n >= 2 { counts[n] += 1920*counts[n-2] }
+        if n >= 3 { counts[n] += 61440*counts[n-3] }
+        if n >= 4 { counts[n] += 1048576*counts[n-4] }
+    }
+    counts[bytes]
+}
+
+fn describe_bytes(mut b: std.meta.Builder, domain: std.meta.Def, offset: u64, bytes: u64) -> std.meta.Expr {
+    let d = text_domain(utf8_count(bytes)-1,offset,bytes*8,bytes <= 1,bytes <= 1,"bytes")
+    emit_domain(mut b,domain,d)
+}
+
+// Each constant ASCII separator forces a scalar boundary. Two single
+// variable bytes separated by "-" have 128*128 choices, not utf8_count(2).
+fn fixed_domain(template: str, offset: u64) -> Domain {
+    let bytes = 0u64
+    let run = 0u64
+    let count = 1u64
+    for i in 0..template.len() {
+        if template.byte(i) == 0 {
+            run += 1
+            bytes += 1
+        } else if run != 0 {
+            count *= utf8_count(run)
+            run = 0
+        }
+    }
+    count *= utf8_count(run)
+    text_domain(count-1,offset,bytes*8,bytes <= 1,bytes <= 1,"bytes")
+}
+
+// The caller has already validated the plan and its total width.
+priv fn compiled_domain(plan: str, offset: u64, width: u64) -> Domain {
+    if is_machine(plan) {
+        let .Some(n) = automaton_size(plan) else {
+            assert false
+            return text_domain(0,offset,width,false,false,"automaton")
+        }
+        return text_domain(n-1,offset,width,true,true,"automaton")
+    }
+    let cursor = Cursor {}
+    let count = 1u64
+    let full = false
+    let ordered = true
+    let dense = true
+    let gap = false
+    while cursor.at < plan.len() {
+        let .Some(g) = advance(mut cursor,plan) else {
+            assert false
+            return text_domain(0,offset,width,false,false,"pattern")
+        }
+        if g.size == 1 { continue }
+        // Low groups vary first in code order. A hole in a low group
+        // repeats for every higher code, breaking global contiguity.
+        if gap { dense = false }
+        if g.mask != g.size-1 { gap = true }
+        if count > 1 || g.variable || g.base == CHOICE { ordered = false }
+        // A validated plan has at most 64 bits, so the only overflowing
+        // product is exactly 2^64.
+        if count > std.u64.MAX/g.size { full = true }
+        else { count *= g.size }
+    }
+    let last = if full { std.u64.MAX } else { count-1 }
+    text_domain(last,offset,width,ordered,dense,"pattern")
+}
+
+/// Inspect a standalone pattern with no field offset.
+pub fn pattern_domain(source: str) -> Option<Domain> {
+    let .Some(plan) = pattern_compile(source) else { return .None }
+    let .Some(width) = plan_width(plan) else { return .None }
+    .Some(compiled_domain(plan,0,width))
+}

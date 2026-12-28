@@ -1,0 +1,25 @@
+namespace predicate_tests
+
+type Address = str where refine.is_ascii(self) && refine.is_trimmed(self) &&
+    refine.contains(self,"@") && refine.count_occurrences(self,"@") == 1
+
+struct Message { recipient: Address }
+
+test "bounded searches agree with runtime text functions including empty and overlapping needles" {
+    let message = Message { recipient: Address("a@b") }
+    assert message.recipient == "a@b"
+    let parts: Vec<str> = ["","a","aa"," a","@","é","猫","\0","\t", "ababa", "0123456789abcdef0123456789abcdef"]
+    for a in parts {
+        for b in parts {
+            let s = a.concat(b)
+            assert refine.is_ascii(s) == s.is_ascii()
+            assert refine.is_trimmed(s) == (s.trim() == s)
+            for needle in parts {
+                assert refine.contains(s,needle) == s.contains(needle)
+                assert refine.count_occurrences(s,needle) == s.count(needle)
+            }
+        }
+    }
+    assert refine.count_occurrences("aaaaa","aa") == 2
+    assert refine.contains("","") && refine.count_occurrences("","") == 0
+}

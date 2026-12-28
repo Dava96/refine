@@ -1,0 +1,91 @@
+namespace refine
+
+// A single bounded alphabet, surrounded by arbitrary printable literals.
+// The validated plan establishes that all length blocks together fit u64.
+priv fn bounded_expr(mut b: std.meta.Builder, s: std.meta.Schema, program: str,
+    input: std.meta.Expr, reading: bool) -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    let at = 0u64
+    while at < program.len() && program.byte(at) >= 32 { at += 1 }
+    if at == program.len() || program.byte(at) != BOUNDED { return .None }
+    let cursor = Cursor { at, bytes: at }
+    let .Some(g) = advance(mut cursor,program) else { return .None }
+    for i in cursor.at..program.len() {
+        if program.byte(i) < 32 { return .None }
+    }
+    let plan = std.meta.str_lit(mut b,program)
+    let pos = std.meta.u64_lit(mut b,at)
+    let minimum = std.meta.u64_lit(mut b,g.minimum)
+    let maximum = std.meta.u64_lit(mut b,cursor.bytes-at)
+    let radix = std.meta.u64_lit(mut b,g.radix)
+    if reading {
+        let read = std.meta.declared_use(s,"refine.read_bounded")?
+        return .Some(quote { $read($input,$plan,$pos,$minimum,$maximum,$radix) })
+    }
+    let base = program.byte(g.table).to_u64()
+    if program.byte(g.table+g.radix-1).to_u64() != base+g.radix-1 { base = 0 }
+    let first = std.meta.u64_lit(mut b,base)
+    let rank = std.meta.declared_use(s,"refine.rank_bounded")?
+    .Some(quote { $rank($input,$plan,$pos,$minimum,$maximum,$radix,$first) })
+}
+
+/// Generated for a validated bounded group. Each extra leading digit
+/// adds one before subsequent multiplications, producing the exact sum
+/// of the shorter length blocks without a second loop.
+@inline(always)
+pub fn rank_bounded(value: str, plan: str, pos: u64, minimum: u64, maximum: u64,
+    radix: u64, first: u64) -> Option<u64> {
+    if minimum >= maximum || maximum > 19 || radix == 0 || radix > 95 ||
+        pos > 128 || pos+4+radix > plan.len() { return .None }
+    let suffix = plan.len()-pos-4-radix
+    if suffix > 128 || value.len() < pos+minimum+suffix || value.len() > pos+maximum+suffix { return .None }
+    let end = value.len()-suffix
+    for i in 0..pos {
+        if value.byte(i) != plan.byte(i) { return .None }
+    }
+    for i in 0..suffix {
+        if value.byte(end+i) != plan.byte(pos+4+radix+i) { return .None }
+    }
+    let code = 0u64
+    for i in pos..end {
+        let c = value.byte(i).to_u64()
+        let digit = 0u64
+        if first != 0 {
+            if c < first || c-first >= radix { return .None }
+            digit = c-first
+        } else {
+            while digit < radix && plan.byte(pos+4+digit).to_u64() != c { digit += 1 }
+            if digit == radix { return .None }
+        }
+        if end-i > minimum { digit += 1 }
+        if code > (std.u64.MAX-digit)/radix { return .None }
+        code = code*radix+digit
+    }
+    .Some(code)
+}
+
+/// Decode the mandatory tail in the ordinary base, then the optional
+/// leading digits in bijective base. Residual quotient means a hole.
+@inline(always)
+pub fn read_bounded(word: u64, plan: str, pos: u64, minimum: u64, maximum: u64, radix: u64) -> str {
+    if minimum >= maximum || maximum > 19 || radix == 0 || radix > 95 ||
+        pos > 128 || pos+4+radix > plan.len() { return "" }
+    let suffix = plan.len()-pos-4-radix
+    if suffix > 128 || pos+maximum+suffix > 128 { return "" }
+    let bytes: [u8; 128] = [0; 128]
+    let end = pos+maximum
+    let code = word
+    for i in 0..maximum {
+        if i >= minimum {
+            if code == 0 { break }
+            code -= 1
+        }
+        end -= 1
+        bytes[end] = plan.byte(pos+4+code%radix)
+        code /= radix
+    }
+    if code != 0 { return "" }
+    for i in 0..pos { bytes[end-pos+i] = plan.byte(i) }
+    for i in 0..suffix { bytes[pos+maximum+i] = plan.byte(pos+4+radix+i) }
+    if (try std.text.from_utf8_slice(bytes[(end-pos)..(pos+maximum+suffix)])).ok() is .Some(value) { return value }
+    ""
+}

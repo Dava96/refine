@@ -1,0 +1,478 @@
+namespace refine
+
+// One opcode per literal or letter, one per counted decimal group.
+// Printable bytes represent themselves. 1..19 represent the digit count.
+const UPPER: u8 = 20
+const LOWER: u8 = 21
+const CLASS: u8 = 22
+const CHOICE: u8 = 23
+const OPTIONAL_CHOICE: u8 = 24
+const BOUNDED: u8 = 25
+
+priv fn is_machine(plan: str) -> bool { plan.len() != 0 && plan.byte(0) == 26 }
+
+// Length-prefixed alternatives, numbered in declaration order.
+priv fn choices(pattern: str, mut i: u64, grouped: bool) -> Option<str> {
+    let plan = ""
+
+    let count = 0u64
+    for branch in 0u64..32 {
+        let text = ""
+        while i < pattern.len() {
+            let c = pattern.byte(i)
+            if c == '|' || (grouped && c == ')') { break }
+            i += 1
+            if c == '\\' {
+                if i == pattern.len() { return .None }
+                c = pattern.byte(i)
+                i += 1
+                if !metachar(c) && c != '-' { return .None }
+            } else if c < 32 || c > 126 || metachar(c) { return .None }
+            text.push_byte(c & 127)
+            if text.len() > 127 { return .None }
+        }
+        if text.len() == 0 { return .None }
+        plan.push_byte(text.len().to_u8() & 127)
+        for k in 0..text.len() { plan.push_byte(text.byte(k) & 127) }
+        count += 1
+        if i == pattern.len() {
+            if grouped { return .None }
+        } else {
+            i += 1
+            if pattern.byte(i-1) == '|' { continue }
+        }
+        let header = ""
+        if grouped && i < pattern.len() && pattern.byte(i) == '?' {
+            i += 1
+            header.push_byte(OPTIONAL_CHOICE & 127)
+        } else {
+            if count < 2 { return .None }
+            header.push_byte(CHOICE & 127)
+        }
+        plan.push_byte(0)
+        return .Some(header.concat(plan))
+    }
+    .None
+}
+
+priv fn equal_part(a: str, start: u64, b: str, offset: u64, n: u64) -> bool {
+    for k in 0..n { if a.byte(start+k) != b.byte(offset+k) { return false } }
+    true
+}
+
+// Printable ASCII only. Quoting class punctuation makes ranges unambiguous.
+priv fn class_endpoint(pattern: str, mut i: u64) -> u8 {
+    if i >= pattern.len() { return 0 }
+    let c = pattern.byte(i)
+    i += 1
+    if c == '\\' {
+        if i >= pattern.len() { return 0 }
+        let escaped = pattern.byte(i)
+        i += 1
+        if escaped == '-' || metachar(escaped) { return escaped }
+        return 0
+    }
+    if c < 32 || c > 126 || c == '[' || c == ']' || c == '-' { return 0 }
+    c
+}
+
+priv fn alphabet(pattern: str, mut i: u64) -> str {
+    if i >= pattern.len() || pattern.byte(i) == '^' { return "" }
+    let seen: [bool; 128] = [false; 128]
+    while i < pattern.len() && pattern.byte(i) != ']' {
+        let lo = class_endpoint(pattern,mut i)
+        if lo == 0 { return "" }
+        let hi = lo
+        if i < pattern.len() && pattern.byte(i) == '-' {
+            i += 1
+            hi = class_endpoint(pattern,mut i)
+            if hi < lo { return "" }
+        }
+        for k in lo.to_u64()..(hi.to_u64()+1) { seen[k] = true }
+    }
+    if i == pattern.len() { return "" }
+    i += 1
+    let letters = ""
+    for k in 32u64..127 { if seen[k] { letters.push_byte(k.to_u8() & 127) } }
+    letters
+}
+
+priv fn metachar(c: u8) -> bool {
+    let special = r".^$*+?()[]{}|\"
+    for i in 0..special.len() {
+        if special.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn repeat_count(pattern: str, mut i: u64) -> Option<u64> {
+    let start = i
+    let n = 0u64
+    while i < pattern.len() && std.text.is_ascii_digit(pattern.byte(i)) {
+        if start != i && n == 0 { return .None }
+        n = n * 10 + (pattern.byte(i).to_u64() - 48)
+        if n > 19 { return .None }
+        i += 1
+    }
+    if start == i { return .None }
+    .Some(n)
+}
+
+priv fn repetition(pattern: str, mut i: u64) -> (u64,u64) {
+    if i < pattern.len() && pattern.byte(i) == '?' { i += 1; return (0,1) }
+    if i == pattern.len() || pattern.byte(i) != '{' { return (1,1) }
+    i += 1
+    let .Some(low) = repeat_count(pattern,mut i) else { return (0,0) }
+    let high = low
+    if i < pattern.len() && pattern.byte(i) == ',' {
+        i += 1
+        let .Some(n) = repeat_count(pattern,mut i) else { return (0,0) }
+        high = n
+    }
+    if high < low || i == pattern.len() || pattern.byte(i) != '}' { return (0,0) }
+    i += 1
+    (low,high)
+}
+
+/// Compile a bounded ASCII pattern to an opaque plan for generated methods.
+pub fn pattern_compile(pattern: str) -> Option<str> {
+    // Keep existing packed data stable. A machine is only used for patterns
+    // the original group codec could not represent.
+    if group_compile(pattern) is .Some(plan) { return .Some(move plan) }
+    automaton_compile(pattern)
+}
+
+priv fn group_compile(pattern: str) -> Option<str> {
+    let plan = ""
+    let i = 0u64
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        i += 1
+        if c == '|' {
+            let first = 0u64
+            let .Some(options) = choices(pattern,mut first,false) else { return .None }
+            plan = move options
+            break
+        }
+        if c == '(' {
+            let .Some(options) = choices(pattern,mut i,true) else { return .None }
+            plan = plan.concat(options)
+            continue
+        }
+        if c == '[' {
+            let chars = alphabet(pattern,mut i)
+            if chars.len() == 0 { return .None }
+            let bounds = repetition(pattern,mut i)
+            let n = bounds.1
+            if n == 0 { return .None }
+            if bounds.0 == n && (chars == "ABCDEFGHIJKLMNOPQRSTUVWXYZ" || chars == "abcdefghijklmnopqrstuvwxyz") {
+                let op = if chars.byte(0) == 'A' { UPPER } else { LOWER }
+                for j in 0..n { plan.push_byte(op & 127) }
+            } else if bounds.0 == n && chars == "0123456789" {
+                plan.push_byte(n.to_u8() & 127)
+            } else {
+                if bounds.0 == n { plan.push_byte(CLASS & 127) }
+                else {
+                    plan.push_byte(BOUNDED & 127)
+                    plan.push_byte(bounds.0.to_u8() & 127)
+                }
+                plan.push_byte(n.to_u8() & 127)
+                plan.push_byte(chars.len().to_u8() & 127)
+                for j in 0..chars.len() { plan.push_byte(chars.byte(j) & 127) }
+            }
+            continue
+        } else if c == '\\' {
+            if i == pattern.len() { return .None }
+            c = pattern.byte(i)
+            i += 1
+            if !metachar(c) && c != '-' { return .None }
+        } else if c < 32 || c > 126 || metachar(c) { return .None }
+        plan.push_byte(c & 127)
+    }
+    if plan_width(plan) is .None { return .None }
+    .Some(move plan)
+}
+
+@derive(Copy)
+struct Cursor { variable: bool = false, at: u64 = 0, bits: u64 = 0, bytes: u64 = 0 }
+
+@derive(Copy)
+struct Group { minimum: u64 = 0, variable: bool = false, table: u64 = 0, base: u8, radix: u64, size: u64, mask: u64 }
+
+// Also validate plans supplied directly to the public helpers. A nonzero
+// mask implies that the previous shift is strictly less than 64.
+priv fn advance(mut cursor: Cursor, plan: str) -> Option<Group> {
+    let op = plan.byte(cursor.at)
+    cursor.at += 1
+    let table = 0u64
+    let minimum = 0u64
+    let variable = false
+    let base = op
+    let size = 1u64
+    let len = 1u64
+    if op >= 1 && op <= 19 {
+        base = '0'
+        len = op.to_u64()
+        for i in 0..len { size *= 10 }
+    } else if op == UPPER || op == LOWER {
+        base = if op == UPPER { 'A' } else { 'a' }
+        size = 26
+    } else if op == CHOICE || op == OPTIONAL_CHOICE {
+        table = cursor.at
+        size = 0
+        len = 0
+        while cursor.at < plan.len() && plan.byte(cursor.at) != 0 {
+            let n = plan.byte(cursor.at).to_u64()
+            if n > 127 || n >= plan.len()-cursor.at || size == 32 { return .None }
+            let prev = table
+            while prev < cursor.at {
+                let m = plan.byte(prev).to_u64()
+                if m == n && equal_part(plan,prev+1,plan,cursor.at+1,n) { return .None }
+                prev += m+1
+            }
+            cursor.at += 1
+            for j in 0..n {
+                let c = plan.byte(cursor.at+j)
+                if c < 32 || c > 126 { return .None }
+            }
+            if size > 0 && n != len { variable = true }
+            if n > len { len = n }
+            cursor.at += n
+            size += 1
+        }
+        if size == 0 || cursor.at == plan.len() { return .None }
+        if op == OPTIONAL_CHOICE {
+            // The terminating zero doubles as the final, absent branch.
+            size += 1
+            variable = true
+            base = CHOICE
+        }
+        if size < 2 { return .None }
+        cursor.at += 1
+    } else if op == CLASS || op == BOUNDED {
+        if op == BOUNDED {
+            if cursor.at == plan.len() { return .None }
+            minimum = plan.byte(cursor.at).to_u64()
+            cursor.at += 1
+            variable = true
+        }
+        if plan.len() - cursor.at < 2 { return .None }
+        len = plan.byte(cursor.at).to_u64()
+        let radix = plan.byte(cursor.at+1).to_u64()
+        cursor.at += 2
+        table = cursor.at
+        if len == 0 || len > 19 || radix == 0 || radix > plan.len()-table { return .None }
+        if variable && minimum >= len { return .None }
+        let prev = 31u8
+        for j in 0..radix {
+            let letter = plan.byte(table+j)
+            if letter <= prev || letter > 126 { return .None }
+            prev = letter
+        }
+        cursor.at += radix
+        // Sum the distinct length blocks, guarding both operations.
+        let block = 1u64
+        size = if variable && minimum == 0 { 1u64 } else { 0u64 }
+        for j in 1u64..(len+1) {
+            if block > std.u64.MAX / radix { return .None }
+            block *= radix
+            if j == len || (variable && j >= minimum) {
+                if size > std.u64.MAX-block { return .None }
+                size += block
+            }
+        }
+    } else if op < 32 || op > 126 { return .None }
+    let mask = 0u64
+    if size > 1 {
+        let zeros = std.u64.leading_zeros(size - 1)
+        mask = std.u64.MAX >> zeros
+        cursor.bits += 64 - zeros
+    }
+    // One variable group has a unique length once the fixed suffix is known.
+    // Empty text is reserved for a failed decode.
+    if (op == OPTIONAL_CHOICE || (op == BOUNDED && minimum == 0))
+        && cursor.bytes == 0 && cursor.at == plan.len() { return .None }
+    if variable && cursor.variable { return .None }
+    if variable { cursor.variable = true }
+    cursor.bytes += len
+    if cursor.bits > 64 || cursor.bytes > 128 { return .None }
+    let radix = if table != 0 { cursor.at-table } else if len > 1 { 10u64 } else { size }
+    .Some(Group { minimum, variable, table, base, radix, size, mask })
+}
+
+pub fn plan_width(plan: str) -> Option<u64> {
+    if is_machine(plan) {
+        let .Some(size) = automaton_size(plan) else { return .None }
+        return .Some(space(size-1).bits)
+    }
+    if plan.len() == 0 { return .None }
+    let cursor = Cursor {}
+    while cursor.at < plan.len() {
+        if advance(mut cursor,plan) is .None { return .None }
+    }
+    .Some(cursor.bits)
+}
+
+pub fn pattern_width(pattern: str) -> Option<u64> {
+    let .Some(plan) = pattern_compile(pattern) else { return .None }
+    plan_width(plan)
+}
+
+// The first group wins a tie. Subtract the last valid code from the
+// mask so a 64-bit decimal group never requires computing 2^64.
+priv fn pattern_space(plan: str) -> (u64,u64,u64) {
+    if is_machine(plan) {
+        let .Some(size) = automaton_size(plan) else { return (0,0,0) }
+        return (size,space(size-1).mask-(size-1),0)
+    }
+    let cursor = Cursor {}
+    let first = 0u64
+    let slots = 0u64
+    let offset = 0u64
+    while cursor.at < plan.len() {
+        let shift = cursor.bits
+        let .Some(g) = advance(mut cursor,plan) else { return (0,0,0) }
+        let unused = g.mask - (g.size - 1)
+        if unused > slots {
+            first = g.size
+            slots = unused
+            offset = shift
+        }
+    }
+    (first,slots,offset)
+}
+
+priv fn pack_pattern(value: str, plan: str) -> Option<u64> {
+    if is_machine(plan) {
+        return automaton_encode(value,plan)
+    }
+    if plan.len() == 0 { return .None }
+    let cursor = Cursor {}
+    let word = 0u64
+    let pos = 0u64
+    while cursor.at < plan.len() {
+        let maximum = cursor.bytes
+        let start = pos
+        let shift = cursor.bits
+        let .Some(g) = advance(mut cursor,plan) else { return .None }
+        let n = cursor.bytes-maximum
+        if g.variable {
+            let remaining = cursor
+            while remaining.at < plan.len() {
+                if advance(mut remaining,plan) is .None { return .None }
+            }
+            let suffix = remaining.bytes-cursor.bytes
+            if value.len() < start+suffix || value.len() > remaining.bytes { return .None }
+            n = value.len()-start-suffix
+        }
+        pos += n
+        if pos > value.len() { return .None }
+        if g.base == CHOICE {
+            let at = g.table
+            let index = 0u64
+            while index < g.size {
+                let m = plan.byte(at).to_u64()
+                if m == n && equal_part(value,start,plan,at+1,n) { break }
+                at += m+1
+                index += 1
+            }
+            if index == g.size { return .None }
+            word |= index << shift
+            continue
+        }
+        let code = 0u64
+        for j in start..pos {
+            let c = value.byte(j)
+            if g.table != 0 {
+                let digit = 0u64
+                while digit < g.radix && plan.byte(g.table+digit) != c { digit += 1 }
+                if digit == g.radix { return .None }
+                code = code * g.radix + digit
+                continue
+            }
+            if c < g.base || (c - g.base).to_u64() >= g.radix { return .None }
+            code = code * g.radix + (c - g.base).to_u64()
+        }
+        if g.base == BOUNDED {
+            if n < g.minimum { return .None }
+            let block = 1u64
+            for j in 0..n {
+                if j >= g.minimum { code += block }
+                block *= g.radix
+            }
+        }
+        if g.mask != 0 { word |= code << shift }
+    }
+    if pos != value.len() { return .None }
+    .Some(word)
+}
+
+pub fn plan_try_encode(value: str, plan: str) -> Option<u64> {
+    pack_pattern(value,plan)
+}
+
+pub fn require_code(result: Option<u64>) -> u64 {
+    if result is .Some(code) { return code }
+    assert false
+    0
+}
+
+pub fn plan_fits(value: str, plan: str) -> bool {
+    pack_pattern(value,plan) is .Some(_)
+}
+
+pub fn plan_encode(value: str, plan: str) -> u64 {
+    if pack_pattern(value,plan) is .Some(word) { return word }
+    assert false
+    0
+}
+
+pub fn plan_decode(word: u64, plan: str) -> str {
+    if is_machine(plan) {
+        return automaton_decode(word,plan)
+    }
+    let pos = 0u64
+    let bytes: [u8; 128] = [0; 128]
+    let cursor = Cursor {}
+    while cursor.at < plan.len() {
+        let maximum = cursor.bytes
+        let start = pos
+        let shift = cursor.bits
+        let .Some(g) = advance(mut cursor,plan) else { return "" }
+        pos += cursor.bytes-maximum
+        if g.mask == 0 && g.table == 0 {
+            bytes[start] = g.base
+            continue
+        }
+        let code = if g.mask == 0 { 0u64 } else { (word >> shift) & g.mask }
+        if code >= g.size { return "" }
+        if g.base == CHOICE {
+            let at = g.table
+            for k in 0..code { at += plan.byte(at).to_u64()+1 }
+            let n = plan.byte(at).to_u64()
+            for k in 0..n { bytes[start+k] = plan.byte(at+1+k) }
+            pos = start+n
+            continue
+        }
+        if g.base == BOUNDED {
+            let block = 1u64
+            for j in 0..(cursor.bytes-maximum) {
+                if j >= g.minimum {
+                    if code < block { pos = start+j; break }
+                    code -= block
+                }
+                block *= g.radix
+            }
+        }
+        let end = pos
+        while end > start {
+            end -= 1
+            let digit = code % g.radix
+            bytes[end] = if g.table == 0 { g.base + digit.to_u8() } else { plan.byte(g.table+digit) }
+            code /= g.radix
+        }
+    }
+    if cursor.bits < 64 && (word >> cursor.bits) != 0 { return "" }
+    if (try std.text.from_utf8_slice(bytes[0..pos])).ok() is .Some(value) { return value }
+    ""
+}

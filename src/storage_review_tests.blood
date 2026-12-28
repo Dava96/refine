@@ -1,0 +1,54 @@
+namespace refine_tests
+
+@derive(Copy)
+enum Only { One }
+
+@derive(Copy, refine.BitPacked)
+struct EndTag { value: Whole, tag: Only }
+
+test "single-variant enum uses zero bits at offset 64" {
+    let x = EndTag { value: Whole(std.u64.MAX), tag: .One }
+    assert x.pack().raw() == std.u64.MAX && EndTag.niche() is .None
+    assert EndTag.domains().tag.offset == 64 && EndTag.domains().tag.width == 0
+    assert EndTag.from_raw(std.u64.MAX) is .Some(y) && y.tag is .One && y.value == std.u64.MAX
+}
+
+type Bottom = u64 where self <= 2305843009213693951
+
+@derive(Copy, refine.BitPacked)
+struct TopTag { value: Bottom, tag: Option<Colour> }
+
+test "top three bits distinguish enum, absence and every record marker" {
+    let low = (1u64 << 61) - 1
+    for i in 0u64..8 {
+        let word = (i << 61) | low
+        if TopTag.from_raw(word) is .Some(v) {
+            assert v.value == low && v.pack().raw() == word
+            if i == 4 { assert v.tag is .None }
+            else { assert i < 3 && v.tag is .Some(_) }
+        } else { assert i == 3 || i > 4 }
+    }
+    for i in 0u64..3 {
+        assert TopTag.niche_at(i) is .Some(p) && p.raw() == ((i + 5) << 61) && p.unpack() is .None
+    }
+    assert TopTag.niche_at(3) is .None && TopTag.niche_at(std.u64.MAX) is .None
+}
+
+@derive(Copy, refine.BitPacked)
+struct Tags {
+    @refine.BitPacked(niche)
+    left: Option<Colour>,
+    @refine.BitPacked(niche)
+    right: Option<Colour>,
+    @refine.BitPacked(niche)
+    top: Option<Colour>,
+    @refine.BitPacked(niche)
+    bottom: Option<Colour>,
+}
+
+test "each enum niche is occupied before reserving record markers" {
+    assert Tags.niche() is .None && Tags.niche_at(0) is .None
+    for i in 0u64..256 {
+        assert Tags.from_raw(i) is .Some(x) && x.pack().raw() == i
+    }
+}

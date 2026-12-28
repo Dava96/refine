@@ -1,0 +1,53 @@
+namespace refine
+
+fn changed(src: str, index: u64, replacement: u8) -> str {
+    let out = ""
+    for j in 0..src.len() {
+        if index == j { out.push_byte(replacement & 127) }
+        else { out.push_byte(src.byte(j) & 127) }
+    }
+    out
+}
+
+test "the machine plan rejects every truncated prefix and corrupted row" {
+    let .Some(plan) = automaton_compile("A|AA") else { assert false; return }
+    let prefix = ""
+    for i in 0..plan.len() {
+        assert automaton_size(prefix) is .None && automaton_decode(0,prefix) == ""
+        assert automaton_encode("A",prefix) is .None
+        prefix.push_byte(plan.byte(i) & 127)
+    }
+    assert automaton_size(plan.concat("!")) is .None
+    assert automaton_size(plan.concat("é")) is .None
+    let root = row_start(plan,2)
+    // Bad header, count, offset, acceptance, transition count, top count
+    // limb, reversed range, nonprintable transition and self-reference.
+    let bad: Vec<str> = [changed(plan,0,1),changed(plan,1,127),changed(plan,2,63),
+        changed(plan,root,1),changed(plan,root+1,127),changed(plan,root+11,2),
+        changed(plan,root+12,66),changed(plan,root+13,127),changed(plan,root+14,2)]
+    for s in bad {
+        assert automaton_size(s) is .None && automaton_decode(0,s) == ""
+        assert automaton_encode("A",s) is .None
+    }
+}
+
+test "machine boundaries for positions and cardinality" {
+    let .Some(p) = automaton_compile("([01]{9}){7}") else { assert false; return }
+    assert automaton_size(p) is .Some(n) && n == 1u64 << 63
+    let last = (1u64 << 63)-1
+    let x = automaton_decode(last,p)
+    assert x.len() == 63 && automaton_matches(x,p)
+    assert automaton_encode(x,p) is .Some(m) && m == last
+    assert automaton_decode(last+1,p) == ""
+    assert automaton_compile("([01]{8}){8}") is .None
+    assert automaton_compile("[A-P]{16}") is .None
+}
+
+test "highly ambiguous binary blocks retain one code per sequence" {
+    let .Some(p) = automaton_compile("[01]{1,9}([01]{0,9}){6}") else { assert false; return }
+    assert automaton_size(p) is .Some(n) && n == std.u64.MAX-1
+    let x = automaton_decode(std.u64.MAX-2,p)
+    assert x.len() == 63 && automaton_matches(x,p)
+    assert automaton_encode(x,p) is .Some(k) && k == std.u64.MAX-2
+    assert automaton_decode(std.u64.MAX-1,p) == ""
+}

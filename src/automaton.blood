@@ -1,0 +1,326 @@
+namespace refine
+
+// Bounded position automaton. Each occurrence of a byte class owns one
+// position, even when several occurrences spell the same character.
+// The top bit is the accepting position, which consumes no input.
+const ACCEPT: u64 = 1u64 << 63
+
+struct Positions {
+    letters: Vec<str>,
+    follow: [u64; 63],
+}
+
+@derive(Copy)
+struct Fragment { first: u64 = 0, last: u64 = 0, nullable: bool = true }
+
+priv fn sequence(mut p: Positions, left: Fragment, right: Fragment) -> Fragment {
+    let last = left.last
+    while last != 0 {
+        let k = std.u64.trailing_zeros(last)
+        p.follow[k] |= right.first
+        last &= last-1
+    }
+    Fragment {
+        first: if left.nullable { left.first | right.first } else { left.first },
+        last: if right.nullable { left.last | right.last } else { right.last },
+        nullable: left.nullable && right.nullable,
+    }
+}
+
+// Copy the entire fragment before linking the repetitions. Otherwise the
+// first copy's edges to the next copy would leak into its own clones.
+priv fn repeat_fragment(mut p: Positions, start: u64, f: Fragment, low: u64, high: u64) -> Option<Fragment> {
+    let width = p.letters.len()-start
+    if high == 0 || start+high*width > 63 { return .None }
+    for i in 1u64..high {
+        for j in start..(start+width) {
+            let letters = p.letters[j].clone()
+            p.follow[p.letters.len()] = p.follow[j] << (i*width)
+            p.letters.push(move letters)
+        }
+    }
+    let out = Fragment {}
+    for i in 0..high {
+        let copy = Fragment {
+            first: f.first << (i*width), last: f.last << (i*width), nullable: f.nullable || i >= low
+        }
+        out = sequence(mut p,out,copy)
+    }
+    .Some(out)
+}
+
+// Concatenation binds more tightly than alternation. Each call consumes
+// its closing ')' except at the outermost level.
+priv fn expression(source: str, mut at: u64, mut p: Positions, depth: u64) -> Option<Fragment> {
+    if depth > 12 { return .None }
+    let alternatives = Fragment { nullable: false }
+    let branch = Fragment {}
+    while true {
+        let done = at == source.len()
+        let c = if done { 0u8 } else { source.byte(at) }
+        if done || c == ')' || c == '|' {
+            if branch.first == 0 { return .None }
+            alternatives.first |= branch.first
+            alternatives.last |= branch.last
+            alternatives.nullable = alternatives.nullable || branch.nullable
+            if !done { at += 1 }
+            if c == '|' { branch = Fragment {}; continue }
+            if done != (depth == 0) { return .None }
+            return .Some(alternatives)
+        }
+        at += 1
+        let start = p.letters.len()
+        if start >= 63 { return .None }
+        let f = Fragment {}
+        if c == '(' {
+            let .Some(inner) = expression(source,mut at,mut p,depth+1) else { return .None }
+            f = inner
+        } else {
+            let letters = ""
+            if c == '[' {
+                letters = alphabet(source,mut at)
+                if letters.len() == 0 { return .None }
+            } else {
+                if c == '\\' {
+                    if at == source.len() { return .None }
+                    c = source.byte(at)
+                    at += 1
+                    if !metachar(c) && c != '-' { return .None }
+                } else if c < 32 || c > 126 || metachar(c) { return .None }
+                letters.push_byte(c & 127)
+            }
+            p.letters.push(move letters)
+            let bit = 1u64 << start
+            f = Fragment { first: bit, last: bit, nullable: false }
+        }
+        let count = repetition(source,mut at)
+        let .Some(part) = repeat_fragment(mut p,start,f,count.0,count.1) else { return .None }
+        branch = sequence(mut p,branch,part)
+    }
+    .None
+}
+
+// Subset states become rows in postorder. Each edge goes to an earlier
+// row because the underlying positions only point forward. Merge adjacent
+// characters with identical transitions into one inclusive interval.
+struct Rows {
+    subsets: Vec<u64>,
+    sizes: Vec<u64>,
+    offsets: Vec<u64>,
+    data: str,
+}
+
+priv fn row_id(p: Positions, mask: u64, mut rows: Rows) -> Option<u64> {
+    for i in 0..rows.subsets.len() {
+        if rows.subsets[i] == mask { return .Some(i) }
+    }
+    let targets: [u64; 128] = [0;128]
+    let remaining = mask & ~ACCEPT
+    let first = 127u64
+    let last = 0u64
+    while remaining != 0 {
+        let k = std.u64.trailing_zeros(remaining)
+        let letters = p.letters[k]
+        for j in 0..letters.len() {
+            let c = letters.byte(j).to_u64()
+            targets[c] |= p.follow[k]
+            if c < first { first = c }
+            if c > last { last = c }
+        }
+        remaining &= remaining-1
+    }
+    let accept = mask >> 63
+    let size = accept
+    let edges = ""
+    let i = first
+    while i <= last {
+        let next = targets[i]
+        if next == 0 { i += 1; continue }
+        let lo = i
+        i += 1
+        while i <= last && targets[i] == next { i += 1 }
+        let .Some(id) = row_id(p,next,mut rows) else { return .None }
+        let count = rows.sizes[id]
+        if count > (std.u64.MAX-size)/(i-lo) { return .None }
+        size += count*(i-lo)
+        edges.push_byte(lo.to_u8() & 127)
+        edges.push_byte((i-1).to_u8() & 127)
+        edges.push_byte(id.to_u8() & 127)
+    }
+    let id = rows.sizes.len()
+    if id == 127 || size == 0 { return .None }
+    rows.subsets.push(mask)
+    rows.sizes.push(size)
+    rows.offsets.push(rows.data.len())
+    rows.data.push_byte(accept.to_u8() & 127)
+    rows.data.push_byte((edges.len()/3).to_u8() & 127)
+    for j in 0u64..10 { rows.data.push_byte(((size >> (7*j)) & 127).to_u8() & 127) }
+    for j in 0..edges.len() { rows.data.push_byte(edges.byte(j) & 127) }
+    .Some(id)
+}
+
+priv fn automaton_compile(source: str) -> Option<str> {
+    if source.len() > 512 { return .None }
+    let p = Positions { letters: [], follow: [0;63] }
+    let at = 0u64
+    let .Some(f) = expression(source,mut at,mut p,0) else { return .None }
+    if f.nullable { return .None }
+    let end = Fragment { first: ACCEPT, nullable: false }
+    let _ = sequence(mut p,f,end)
+    let rows = Rows { subsets: [], sizes: [], offsets: [], data: "" }
+    if row_id(p,f.first,mut rows) is .None { return .None }
+    let n = rows.offsets.len()
+    let header = 2+2*n
+    if header+rows.data.len() > 16384 { return .None }
+    let plan = ""
+    plan.push_byte(26)
+    plan.push_byte(n.to_u8() & 127)
+    for offset in rows.offsets {
+        let start = offset+header
+        plan.push_byte((start & 127).to_u8() & 127)
+        plan.push_byte((start >> 7).to_u8() & 127)
+    }
+    .Some(plan.concat(rows.data))
+}
+
+priv fn row_start(plan: str, id: u64) -> u64 {
+    plan.byte(2+id*2).to_u64() + plan.byte(3+id*2).to_u64()*128
+}
+
+priv fn suffixes(plan: str, start: u64) -> u64 {
+    let n = 0u64
+    for j in 0u64..10 { n |= plan.byte(start+2+j).to_u64() << (7*j) }
+    n
+}
+
+// Public helpers also accept user-supplied strings. Validate every row,
+// its topology and its count before doing any unchecked arithmetic.
+priv fn automaton_size(plan: str) -> Option<u64> {
+    if plan.len() < 2 || plan.len() > 16384 || plan.byte(0) != 26 { return .None }
+    for j in 0..plan.len() { if plan.byte(j) > 127 { return .None } }
+    let n = plan.byte(1).to_u64()
+    let start = 2+2*n
+    if n == 0 || start > plan.len() { return .None }
+    let depths: [u64; 127] = [0;127]
+    let sizes: [u64; 127] = [0;127]
+    for id in 0..n {
+        if row_start(plan,id) != start || start+12 > plan.len() { return .None }
+        let size = plan.byte(start).to_u64()
+        if size > 1 || (id == n-1 && size != 0) || plan.byte(start+11) > 1 { return .None }
+        let degree = plan.byte(start+1).to_u64()
+        let end = start+12+3*degree
+        if end > plan.len() { return .None }
+        let last = 31u8
+        for j in 0..degree {
+            let edge = start+12+3*j
+            let lo = plan.byte(edge)
+            let hi = plan.byte(edge+1)
+            let to = plan.byte(edge+2).to_u64()
+            if lo <= last || hi < lo || hi > 126 || to >= id { return .None }
+            let width = (hi-lo).to_u64()+1
+            if sizes[to] > (std.u64.MAX-size)/width { return .None }
+            size += sizes[to]*width
+            if depths[id] <= depths[to] { depths[id] = depths[to]+1 }
+            last = hi
+        }
+        if size == 0 || size != suffixes(plan,start) || depths[id] > 63 { return .None }
+        sizes[id] = size
+        start = end
+    }
+    if start != plan.len() { return .None }
+    .Some(sizes[n-1])
+}
+
+// Only called on a plan constructed by pattern(). The two bounded loops
+// keep the recognizer admissible as an ordinary Blood refinement predicate.
+priv fn automaton_matches(value: str, plan: str) -> bool {
+    if value.len() > 63 { return false }
+    let start = row_start(plan,plan.byte(1).to_u64()-1)
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let degree = plan.byte(start+1).to_u64()
+        for j in 0..degree {
+            let edge = start+12+3*j
+            if c >= plan.byte(edge) && c <= plan.byte(edge+1) {
+                start = row_start(plan,plan.byte(edge+2).to_u64())
+                break
+            }
+        } else { return false }
+    }
+    plan.byte(start) == 1
+}
+
+// Lexicographic rank. A complete prefix precedes every strict extension.
+priv fn automaton_encode(value: str, plan: str) -> Option<u64> {
+    if automaton_size(plan) is .None { return .None }
+    rank_validated(value,plan)
+}
+
+// Only the table is trusted. Membership is checked while ranking each value.
+priv fn rank_validated(value: str, plan: str) -> Option<u64> {
+    if value.len() > 63 { return .None }
+    let start = row_start(plan,plan.byte(1).to_u64()-1)
+    let rank = 0u64
+    for i in 0..value.len() {
+        rank += plan.byte(start).to_u64()
+        let c = value.byte(i)
+        let degree = plan.byte(start+1).to_u64()
+        for j in 0..degree {
+            let edge = start+12+3*j
+            let lo = plan.byte(edge)
+            let hi = plan.byte(edge+1)
+            if c < lo { return .None }
+            let target = row_start(plan,plan.byte(edge+2).to_u64())
+            // The first character in an edge contributes zero to the rank.
+            // Avoid reconstructing a ten-byte suffix count on that path.
+            if c == lo {
+                start = target
+                break
+            }
+            let block = suffixes(plan,target)
+            if c <= hi {
+                rank += (c-lo).to_u64()*block
+                start = target
+                break
+            }
+            rank += ((hi-lo).to_u64()+1)*block
+        } else { return .None }
+    }
+    if plan.byte(start) == 0 { return .None }
+    .Some(rank)
+}
+
+priv fn automaton_decode(word: u64, plan: str) -> str {
+    let .Some(size) = automaton_size(plan) else { return "" }
+    unrank_validated(word,plan,size)
+}
+
+priv fn unrank_validated(word: u64, plan: str, size: u64) -> str {
+    if word >= size { return "" }
+    let start = row_start(plan,plan.byte(1).to_u64()-1)
+    let rank = word
+    let value = ""
+    for step in 0..plan.byte(1).to_u64() {
+        if plan.byte(start) == 1 {
+            if rank == 0 { return value }
+            rank -= 1
+        }
+        let degree = plan.byte(start+1).to_u64()
+        for j in 0..degree {
+            let edge = start+12+3*j
+            let lo = plan.byte(edge)
+            let hi = plan.byte(edge+1)
+            let target = row_start(plan,plan.byte(edge+2).to_u64())
+            let block = suffixes(plan,target)
+            let span = ((hi-lo).to_u64()+1)*block
+            if rank < span {
+                value.push_byte((lo+(rank/block).to_u8()) & 127)
+                rank = rank % block
+                start = target
+                break
+            }
+            rank -= span
+        }
+    }
+    ""
+}

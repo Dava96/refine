@@ -1,0 +1,29 @@
+namespace catalogue
+const FORMAT: Option<refine.Pattern> = refine.pattern("SKU-[0-9]{6}")
+type Sku = str where refine.matches(self,FORMAT)
+@derive(refine.BitPacked)
+struct Product {
+    @refine.BitPacked(pattern: "SKU-[0-9]{6}")
+    sku: Sku,
+}
+
+test "six decimal digits retain leading zeroes" {
+    let p = Product { sku: Sku("SKU-003417") }
+    assert Product.packed_bits() == 20
+    assert p.pack().raw() == 3417
+    let .Some(row) = Product.from_raw(3417) else { assert false; return }
+    assert row.sku == "SKU-003417"
+    assert Product.from_raw(1000000) is .None
+}
+
+@refine.BitPacked(exact)
+@derive(refine.BitPacked)
+struct ExactProduct {
+    @refine.BitPacked(pattern: "SKU-[0-9]{6}")
+    sku: Sku,
+}
+
+test "a label fits in three bytes in exact mode" {
+    assert std.mem.size_of<ExactProduct.Packed>() == 3
+    assert std.mem.size_of<Product.Packed>() == 4
+}

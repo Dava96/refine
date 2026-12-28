@@ -1,0 +1,70 @@
+namespace bounded_fast_tests
+
+type Label = str where self.len() >= 0
+@derive(refine.BitPacked)
+struct Region {
+    @refine.BitPacked(pattern: "R[0-9]{1,3}")
+    name: Label,
+}
+
+test "bounded decimal preserves leading zeroes, every length transition and all holes" {
+    let .Some(plan) = refine.pattern_compile("R[0-9]{1,3}") else { assert false; return }
+    assert Region.packed_bits() == 11
+    for raw in 0u64..2048 {
+        let expected = refine.plan_decode(raw,plan)
+        if Region.from_raw(raw) is .Some(row) {
+            assert raw < 1110 && row.name == expected && row.pack().raw() == raw
+        } else { assert raw >= 1110 && expected == "" }
+    }
+    for bad in ["","R","Q12","R0000","R:","R/","R1x","Ré","R1\n"] {
+        let row = Region { name: Label(bad.clone()) }
+        assert row.try_pack() is .None
+    }
+}
+
+type Filtered = str where self != "a0Z.b"
+@derive(refine.PackedWord)
+struct Sparse {
+    @refine.BitPacked(pattern: "a[0MZ]{0,4}\\.b")
+    name: Filtered,
+}
+
+test "zero length, sparse alphabets, escaped suffix and independent exclusion" {
+    let .Some(plan) = refine.pattern_compile("a[0MZ]{0,4}\\.b") else { assert false; return }
+    assert Sparse.from_raw(0) is .Some(empty) && empty.name == "a.b"
+    for raw in 0u64..256 {
+        let text = refine.plan_decode(raw,plan)
+        if Sparse.from_raw(raw) is .Some(row) {
+            assert text != "a0Z.b" && text == row.name && row.pack().raw() == raw
+        } else { assert raw >= 121 || text == "a0Z.b" }
+    }
+    for bad in ["a.bx","a", "b0.b","aZ.c","a00MZM.b","a0A.b"] {
+        let row = Sparse { name: Filtered(bad.clone()) }
+        assert row.try_pack() is .None
+    }
+}
+
+@derive(refine.BitPacked)
+struct Unary {
+    @refine.BitPacked(pattern: "[A]{0,19}B")
+    name: Label,
+}
+@derive(refine.BitPacked)
+struct Big {
+    @refine.BitPacked(pattern: "[0-9]{18,19}")
+    name: Label,
+}
+test "bounded singleton class and full width boundary" {
+    for raw in 0u64..32 {
+        if Unary.from_raw(raw) is .Some(row) {
+            assert raw < 20 && str.len(row.name) == raw+1 && row.pack().raw() == raw
+        } else { assert raw >= 20 }
+    }
+    assert Big.packed_bits() == 64
+    for raw in [0u64,999999999999999999,1000000000000000000,10999999999999999999] {
+        let .Some(row) = Big.from_raw(raw) else { assert false; return }
+        assert row.pack().raw() == raw
+    }
+    assert Big.from_raw(11000000000000000000) is .None
+    assert Big.from_raw(std.u64.MAX) is .None
+}

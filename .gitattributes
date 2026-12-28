@@ -1,0 +1,3 @@
+* text=auto eol=lf
+LICENSE -text
+src/*_tests.blood -text

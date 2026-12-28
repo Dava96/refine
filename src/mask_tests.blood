@@ -1,0 +1,24 @@
+namespace mask_tests
+
+test "all printable literals admit only their exact byte" {
+    for i in 32u64..127 {
+        let literal = ""
+        literal.push_byte(i.to_u8() & 127)
+        let pattern = refine.pattern_from_plan(literal)
+        for j in 0u64..128 {
+            let key = ""
+            key.push_byte(j.to_u8() & 127)
+            assert refine.matches(key,pattern) == (i == j)
+        }
+    }
+}
+test "mask boundaries and utf8 aliases" {
+    let both = refine.pattern("[A-Za-z]{2}")
+    assert refine.matches("Ci",both) && !refine.matches("é",both)
+    let range = refine.pattern("[ -~]")
+    for j in 0u64..128 {
+        let key = ""
+        key.push_byte(j.to_u8() & 127)
+        assert refine.matches(key,range) == (j >= 32 && j <= 126)
+    }
+}

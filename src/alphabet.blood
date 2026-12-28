@@ -1,0 +1,166 @@
+namespace refine
+
+// Only accept the complete, canonical call. Punctuation remains literal.
+// Uppercase sorts first in an ASCII class, giving lowercase the set bit.
+priv fn ascii_case_form(rule: str, syntax: bool) -> Option<str> {
+    let i = 0u64
+    if !token(rule,mut i,"std.text.eq_ignore_ascii_case(") ||
+       !token(rule,mut i,"self") || !token(rule,mut i,",") ||
+       !token(rule,mut i,"\"") { return .None }
+    let first = i
+    let letters = 0u64
+    let source = ""
+    while i < rule.len() && rule.byte(i) != 34 {
+        let c = rule.byte(i)
+        if i-first >= 128 || c < 32 || c > 126 || c == 92 || c == 36 { return .None }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+            letters += 1
+            if letters > 64 { return .None }
+            if !syntax { source.push_byte(c & 95); i += 1; continue }
+            source.push_byte(91)
+            source.push_byte(c & 95)
+            source.push_byte((c | 32) & 127)
+            source.push_byte(93)
+        } else {
+            if syntax && metachar(c) { source.push_byte(92) }
+            source.push_byte(c & 127)
+        }
+        i += 1
+    }
+    if i == first || !token(rule,mut i,"\"") || !token(rule,mut i,")") { return .None }
+    skip(rule,mut i)
+    if i != rule.len() { return .None }
+    .Some(move source)
+}
+
+priv fn lower_hex_digits(rule: str) -> Option<u64> {
+    let i = 0u64
+    let before = token(rule,mut i,"std.enc.is_lower_hex(self)")
+    if before && !token(rule,mut i,"&&") { return .None }
+    let .Some(n) = fixed_length(rule,mut i) else { return .None }
+    if !before && (!token(rule,mut i,"&&") || !token(rule,mut i,"std.enc.is_lower_hex(self)")) { return .None }
+    skip(rule,mut i)
+    if i != rule.len() || n == 0 || n > 16 { return .None }
+    .Some(n)
+}
+
+// Reuse the explicit class encoder. At 16 digits one class would need
+// a cardinality of 2^64, so keep two eight-digit groups instead.
+fn alphabet_pattern(rule: str) -> Option<str> {
+    if ascii_case_form(rule,true) is .Some(p) { return .Some(p) }
+    let .Some(n) = lower_hex_digits(rule) else { return .None }
+    if n == 16 { return .Some("[0-9a-f]{8}[0-9a-f]{8}") }
+    let source = "[0-9a-f]{"
+    if n >= 10 { source.push_byte(49) }
+    source.push_byte((48 + n%10).to_u8() & 127)
+    source.push_byte(125)
+    .Some(move source)
+}
+
+// Only the complete inferred alphabet rules reach these two dispatchers.
+// Explicit storage patterns can use a different order or field layout.
+fn fast_alphabet(mut b: std.meta.Builder, s: std.meta.Schema, rule: str, payload: std.meta.Expr)
+    -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    if lower_hex_digits(rule) is .Some(n) {
+        let put = std.meta.declared_use(s,"refine.rank_hex")?
+        let length = std.meta.u64_lit(mut b,n)
+        return .Some(quote { $put($payload,$length) })
+    }
+    if ascii_case_form(rule,false) is .Some(text) {
+        let put = std.meta.declared_use(s,"refine.rank_ascii_case")?
+        let template = std.meta.str_lit(mut b,text)
+        return .Some(quote { $put($payload,$template) })
+    }
+    .None
+}
+
+fn read_alphabet(mut b: std.meta.Builder, s: std.meta.Schema, rule: str, part: std.meta.Expr)
+    -> Option<std.meta.Expr> fails { std.meta.Refused } {
+    if lower_hex_digits(rule) is .Some(n) {
+        let get = std.meta.declared_use(s,"refine.unrank_hex")?
+        let length = std.meta.u64_lit(mut b,n)
+        return .Some(quote { $get($part,$length) })
+    }
+    if ascii_case_form(rule,false) is .Some(text) {
+        let get = std.meta.declared_use(s,"refine.unrank_ascii_case")?
+        let template = std.meta.str_lit(mut b,text)
+        return .Some(quote { $get($part,$template) })
+    }
+    .None
+}
+
+// Keep the first eight nibbles of a sixteen-byte input in the low half.
+@inline(always)
+priv fn hex_layout(word: u64, n: u64) -> u64 {
+    if n == 16 { (word << 32) | (word >> 32) } else { word }
+}
+
+@inline(always)
+pub fn rank_hex(text: str, n: u64) -> Option<u64> {
+    if n == 0 || n > 16 || text.len() != n { return .None }
+    let word = 0u64
+    for i in 0u64..n {
+        let c = text.byte(i)
+        let digit = 0u64
+        if c >= 48 && c <= 57 { digit = (c-48).to_u64() }
+        else if c >= 97 && c <= 102 { digit = (c-87).to_u64() }
+        else { return .None }
+        word = (word << 4) | digit
+    }
+    .Some(hex_layout(word,n))
+}
+
+@inline(always)
+pub fn unrank_hex(raw: u64, n: u64) -> str {
+    if n == 0 || n > 16 || (n < 16 && (raw >> (4*n)) != 0) { return "" }
+    let bytes: [u8; 16] = [0; 16]
+    let word = hex_layout(raw,n)
+    for i in 0u64..n {
+        bytes[n-i-1] = "0123456789abcdef".byte(word & 15)
+        word >>= 4
+    }
+    if (try std.text.from_utf8_slice(bytes[0..n])).ok() is .Some(value) { return value }
+    ""
+}
+
+// The template contains uppercase ASCII letters and exact punctuation.
+// Each letter contributes a bit, in order from the low end of the word.
+@inline(always)
+pub fn rank_ascii_case(text: str, template: str) -> Option<u64> {
+    if template.len() == 0 || template.len() > 128 || text.len() != template.len() { return .None }
+    let word = 0u64
+    let shift = 0u64
+    for i in 0..template.len() {
+        let want = template.byte(i)
+        let c = text.byte(i)
+        if want >= 65 && want <= 90 {
+            if shift == 64 || (c & 223) != want { return .None }
+            word |= ((c >> 5) & 1).to_u64() << shift
+            shift += 1
+        } else if want < 32 || want > 126 || (want >= 97 && want <= 122) || want != c { return .None }
+    }
+    .Some(word)
+}
+
+@inline(always)
+pub fn unrank_ascii_case(raw: u64, template: str) -> str {
+    if template.len() == 0 || template.len() > 128 { return "" }
+    let bytes: [u8; 128] = [0; 128]
+    let word = raw
+    let letters = 0u64
+    for i in 0..template.len() {
+        let c = template.byte(i)
+        if c >= 65 && c <= 90 {
+            if letters == 64 { return "" }
+            bytes[i] = c | ((word & 1).to_u8() << 5)
+            word >>= 1
+            letters += 1
+        } else {
+            if c < 32 || c > 126 || (c >= 97 && c <= 122) { return "" }
+            bytes[i] = c
+        }
+    }
+    if word != 0 { return "" }
+    if (try std.text.from_utf8_slice(bytes[0..template.len()])).ok() is .Some(value) { return value }
+    ""
+}
