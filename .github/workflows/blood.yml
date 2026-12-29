@@ -56,6 +56,12 @@ jobs:
             [[ -f "$manifest" ]] || continue
             (cd "$(dirname "$manifest")" && timeout 60 blood run)
           done
+          mkdir -p "$RUNNER_TEMP/consumer/src"
+          cd "$RUNNER_TEMP/consumer"
+          echo 'Package { name: "consumer", src: "src", caps: [] }' > package.blood
+          echo 'namespace consumer' > src/app.blood
+          blood pkg add "github:$GITHUB_REPOSITORY@$GITHUB_SHA"
+          blood check
 
   report:
     needs: test
@@ -71,7 +77,7 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Report failure or propose a verified update
+      - name: Report failure or merge a verified update
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.test.outputs.version }}
