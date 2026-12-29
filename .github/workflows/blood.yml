@@ -1,0 +1,79 @@
+name: Blood compatibility
+
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-compatibility
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main' && github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      outcome: ${{ steps.suite.outcome }}
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: release
+        name: Install latest stable Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          tag=$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${tag#v}
+          archive="blood-$version-linux-x86_64.tar.gz"
+          gh release download "$tag" -R anomalyco/blood -p "$archive" -p SHA256SUMS.txt
+          awk -v file="$archive" '$2 == file' SHA256SUMS.txt | sha256sum -c -
+          mkdir blood-sdk
+          tar -xzf "$archive" -C blood-sdk
+          echo "$PWD/blood-sdk" >> "$GITHUB_PATH"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Verify toolchain
+        run: |
+          clang --version
+          blood --version
+      - id: suite
+        name: Check and test
+        run: |
+          blood check
+          blood test
+          for manifest in examples/*/package.blood; do
+            [[ -f "$manifest" ]] || continue
+            (cd "$(dirname "$manifest")" && timeout 60 blood run)
+          done
+
+  report:
+    needs: test
+    if: >-
+      !cancelled() &&
+      (needs.test.outputs.outcome == 'failure' ||
+      (needs.test.result == 'success' && needs.test.outputs.outcome == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Report failure or propose a verified update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.test.outputs.version }}
+          OUTCOME: ${{ needs.test.outputs.outcome }}
+        run: python3 .github/blood_report.py
