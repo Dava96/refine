@@ -10,32 +10,61 @@ def run(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
+MARKER = "<!-- blood-compatibility-failure -->"
+
+
+def version_key(version):
+    return tuple(map(int, version.split(".")))
+
+
+def open_failures(repo):
+    pages = json.loads(run("gh", "api", "--paginate", "--slurp",
+                           f"repos/{repo}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100"))
+    for page in pages:
+        for issue in page:
+            if ("pull_request" in issue or issue["user"]["login"] != "github-actions[bot]"
+                    or MARKER not in (issue["body"] or "")):
+                continue
+            match = re.fullmatch(r"Blood (\d+\.\d+\.\d+) compatibility check failed", issue["title"])
+            if match:
+                yield match[1], issue["number"]
+
+
 def report(version, outcome, repo, sha, run_url):
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Unexpected Blood version")
     release = f"https://github.com/anomalyco/blood/releases/tag/v{version}"
     evidence = f"[Blood {version}]({release}) · [Workflow log]({run_url}) · Tested commit {sha}"
 
+    if outcome not in {"success", "failure"}:
+        raise ValueError("Unexpected test outcome")
+    if run("git", "ls-remote", "origin", "refs/heads/main").split()[0] != sha:
+        print("main changed during testing. The next run will test the new commit.")
+        return
+    failures = list(open_failures(repo))
     if outcome == "failure":
         title = f"Blood {version} compatibility check failed"
-        titles = run("gh", "issue", "list", "--state", "open", "--limit", "1000",
-                     "--json", "title", "--jq", ".[].title")
-        if title not in titles.splitlines():
+        if not any(failed == version for failed, _ in failures):
             print(run("gh", "issue", "create", "--title", title, "--body",
-                      f"A package check, test, example or fresh install failed. See the failing step in the log.\n\n{evidence}"))
+                      f"{MARKER}\nA package check, test, example or fresh install failed. "
+                      f"See the failing step in the log.\n\n{evidence}"))
         else:
             print("An open issue already tracks this failure.")
         return
 
-    if outcome != "success":
-        raise ValueError("Unexpected test outcome")
+    # Track latest stable compatibility even if a later release fixes the failure.
+    for failed, number in failures:
+        if version_key(failed) <= version_key(version):
+            print(f"Closing #{number} (Blood {failed}) after Blood {version} passed.")
+            run("gh", "issue", "close", str(number), "--repo", repo, "--reason", "completed")
+
     readme = Path("README.md")
     text = readme.read_text(encoding="utf-8")
     match = re.search(r"^Tested (?:with|on) (?:\*\*)?Blood (\d+\.\d+\.\d+)", text, re.M)
     if not match:
         raise ValueError("Missing Blood compatibility line in README.md")
     current = match[1]
-    if tuple(map(int, version.split("."))) <= tuple(map(int, current.split("."))):
+    if version_key(version) <= version_key(current):
         print(f"Blood {current} is already documented. No update needed.")
         return
 
@@ -47,10 +76,6 @@ def report(version, outcome, repo, sha, run_url):
     if existing and existing[0]["state"] != "open":
         print("A PR was already closed for this release.")
         return
-    if run("git", "ls-remote", "origin", "refs/heads/main").split()[0] != sha:
-        print("main changed during testing. The next run will test the new commit.")
-        return
-
     title = f"Update tested Blood version to {version}"
     readme.write_text(text[:match.start(1)] + version + text[match.end(1):], encoding="utf-8")
     run("git", "add", "--", "README.md")
