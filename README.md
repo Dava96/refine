@@ -1,5 +1,7 @@
 # Refine 0.1.0
 
+[![BloodPkg](https://bloodpkg.org/badge/dava96/refine.svg)](https://bloodpkg.org/pkg/dava96/refine/)
+
 Refine uses refinement types in Blood to pack values into fewer bits. Developers can keep their existing structs and use ranges, fixed text and string patterns to reduce storage and memory use. Smaller records can also speed up scans.
 
 Tested with Blood 0.0.26. Refine uses only the standard library. Its host capability list is empty.
