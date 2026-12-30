@@ -2,7 +2,7 @@
 
 Refine uses refinement types in Blood to pack values into fewer bits. Developers can keep their existing structs and use ranges, fixed text and string patterns to reduce storage and memory use. Smaller records can also speed up scans.
 
-Tested with Blood 0.0.26. Refine uses only the standard library. Its host capability list is empty.
+Tested with Blood 0.0.28. Refine uses only the standard library. Its host capability list is empty.
 
 [View the visualisation](https://dava96.github.io/refine/) · [API reference](API.md) · [Benchmarks and trade-offs](BENCHMARKS.md) · [String layouts](STRINGS.md)
 
